@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.1a1) (2026-12-20)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.0a2...0.1.1a1)
+
+**Merged pull requests:**
+
+- fix\(deps\): floor datasets at 4 in the hf extra [\#2](https://github.com/LeMetadatarr/harvestkit/pull/2) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.0a2](https://github.com/LeMetadatarr/harvestkit/tree/0.1.0a2) (2026-08-14)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/4bedbfb099a7ba9a5073f11d11b7878afca11a4b...0.1.0a2)
