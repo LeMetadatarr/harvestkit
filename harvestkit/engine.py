@@ -42,10 +42,14 @@ from harvestkit.checkpoint import (
     _jsonl_path,
     append_rows,
     count_rows,
+    cut_repeated_page,
+    dataset_size,
     default_output_dir,
+    end_last_line,
     load_checkpoint,
     load_existing_ids,
     save_checkpoint,
+    tail_ids,
 )
 
 LOG = logging.getLogger("metadatarr.scrapers")
@@ -160,6 +164,10 @@ Row = Dict[str, Any]
 Page = Tuple[List[Row], Cursor]
 
 
+class MissingDataError(RuntimeError):
+    """The dataset holds less than its checkpoint records."""
+
+
 class Source(ABC):
     """Base class for a resumable bulk scraper.
 
@@ -181,6 +189,8 @@ class Source(ABC):
     id_field: str = ""
     #: Default seconds between requests; overridable via ``--delay``.
     default_delay: float = 1.0
+    #: Go on when the dataset holds less than the checkpoint records.
+    accept_gap: bool = False
 
     def __init__(self, *, delay: Optional[float] = None) -> None:
         if not self.name:
@@ -224,7 +234,8 @@ class Source(ABC):
         interrupt and re-run: it resumes from the last checkpoint and skips
         rows whose :attr:`id_field` was already written. A complete harvest
         returns at once, with a warning that names the files to delete to
-        harvest again.
+        harvest again. A dataset with less data than the checkpoint records
+        raises :class:`MissingDataError`, unless :attr:`accept_gap` is set.
         """
         output_dir = output_dir or default_output_dir()
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -236,6 +247,7 @@ class Source(ABC):
         # Checkpoint is keyed by `name`; the JSONL dataset by `dataset`.
         ckpt = load_checkpoint(self.name, output_dir)
         cursor = ckpt.get("cursor", self.initial_cursor())
+        end_last_line(dataset, output_dir)
         seen = (load_existing_ids(dataset, self.id_field, output_dir)
                 if self.id_field else set())
         # Exposed for fetch() overrides that need the full persisted id set
@@ -243,6 +255,21 @@ class Source(ABC):
         # just what this process has produced. Updated in place as rows land.
         self._seen = seen
         total = count_rows(dataset, output_dir)
+        lost_rows = max(0, ckpt.get("total", 0) - total)
+        lost_bytes = max(0, ckpt.get("size", 0) - dataset_size(dataset, output_dir))
+        if lost_rows or lost_bytes:
+            files = (f"{_jsonl_path(dataset, output_dir).resolve()} and "
+                     f"{_ckpt_path(self.name, output_dir).resolve()}")
+            if not self.accept_gap:
+                raise MissingDataError(
+                    f"[{self.name}] the dataset lacks data that the checkpoint records: "
+                    f"{lost_rows} rows, {lost_bytes} bytes. To start again, delete "
+                    f"{files}. To go on with the gap, pass --accept-gap "
+                    "(in Python, set accept_gap = True).")
+            LOG.warning("[%s] going on with a gap of %d rows, %d bytes",
+                        self.name, lost_rows, lost_bytes)
+            ckpt = {**ckpt, "total": total, "size": dataset_size(dataset, output_dir)}
+            save_checkpoint(self.name, ckpt, output_dir)
         # A saved null cursor marks a complete harvest. A restart would append
         # every row again for a source with no id_field.
         if cursor is None and "cursor" in ckpt:
@@ -261,28 +288,30 @@ class Source(ABC):
             # the source adds its key at each request, so none is kept
             cursor, next_cursor = _storable(cursor), _storable(next_cursor)
 
+            # What follows the recorded size may be this page, written by a
+            # run that stopped before its checkpoint: cut that copy.
+            if "size" in ckpt and dataset_size(dataset, output_dir) > ckpt["size"]:
+                tail = (tail_ids(dataset, self.id_field, ckpt["size"], output_dir)
+                        if self.id_field else set())
+                if cut_repeated_page(dataset, self._fresh(rows, seen - tail),
+                                     ckpt["size"], output_dir):
+                    seen -= tail
+                    total = count_rows(dataset, output_dir)
+            fresh = self._fresh(rows, seen)
             if self.id_field:
-                fresh = []
-                for r in rows:
-                    val = r.get(self.id_field)
-                    if val is None or val == "":
-                        # No identity to dedup on — keep it, matching scrapers
-                        # that only skipped duplicates when the id was present.
-                        fresh.append(r)
-                        continue
-                    key = str(val)
-                    if key in seen:
-                        continue
-                    seen.add(key)
-                    fresh.append(r)
-            else:
-                fresh = list(rows)
+                seen.update(str(r[self.id_field]) for r in fresh
+                            if r.get(self.id_field) not in (None, ""))
+            # Record where this page starts before it is written.
+            save_checkpoint(self.name,
+                            {**ckpt, "size": dataset_size(dataset, output_dir)},
+                            output_dir)
 
             if fresh:
                 total += append_rows(dataset, fresh, output_dir)
             # Checkpoint the *next* cursor so a restart doesn't re-fetch this page.
-            save_checkpoint(self.name, {"cursor": next_cursor, "total": total},
-                            output_dir)
+            ckpt = {"cursor": next_cursor, "total": total,
+                    "size": dataset_size(dataset, output_dir)}
+            save_checkpoint(self.name, ckpt, output_dir)
             LOG.info("[%s] cursor=%r -> +%d rows (total=%d)",
                      self.name, cursor, len(fresh), total)
 
@@ -295,6 +324,23 @@ class Source(ABC):
             cursor = next_cursor
 
         return total
+
+    def _fresh(self, rows: List[Row], seen: set) -> List[Row]:
+        """The rows of a page whose id is not in *seen* or earlier in the page.
+
+        A row with no id has no identity, so it is always kept.
+        """
+        if not self.id_field:
+            return list(rows)
+        known, fresh = set(seen), []
+        for r in rows:
+            val = r.get(self.id_field)
+            if val is not None and val != "":
+                if str(val) in known:
+                    continue
+                known.add(str(val))
+            fresh.append(r)
+        return fresh
 
 
 # ---------------------------------------------------------------------------
@@ -534,6 +580,8 @@ def run_cli(source_cls: type, argv: Optional[List[str]] = None) -> int:
                     help="seconds between requests (default: source-specific)")
     ap.add_argument("--limit", type=int, default=0,
                     help="stop after the dataset reaches this many rows (0 = all)")
+    ap.add_argument("--accept-gap", action="store_true",
+                    help="go on when the dataset lacks rows that the checkpoint records")
     ap.add_argument("-v", "--verbose", action="store_true")
     source_cls.add_cli_arguments(ap)
     args = ap.parse_args(argv)
@@ -542,6 +590,7 @@ def run_cli(source_cls: type, argv: Optional[List[str]] = None) -> int:
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
     source = source_cls(delay=args.delay)
+    source.accept_gap = args.accept_gap
     source.configure(args)
     total = source.run(Path(args.output), limit=args.limit)
     LOG.info("[%s] finished with %d rows", source_cls.name, total)

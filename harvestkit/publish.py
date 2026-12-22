@@ -32,12 +32,16 @@ from __future__ import annotations
 
 import argparse
 import json
+import logging
 import os
+import re
 from itertools import islice
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional
 
 from harvestkit.checkpoint import count_rows, default_output_dir
+
+LOG = logging.getLogger("metadatarr.scrapers")
 
 # Lazy imports so the module can be inspected without datasets installed
 _datasets = None
@@ -54,6 +58,20 @@ COLLECTIONS: Dict[str, str] = {
 }
 
 _HF_LICENSES_URL = "https://huggingface.co/docs/hub/repositories-licenses"
+
+# The forms that the Hugging Face card template gives for licence "other": an id
+# such as "my-license-1.0", and a URL or a LICENSE file in the dataset repo.
+_LICENSE_NAME = re.compile(r"[a-z0-9]+([.-][a-z0-9]+)*")
+_LICENSE_LINK = re.compile(r"https?://[!-~]+|LICENSE(\.md)?")
+
+# The YAML header of a card.
+_FRONT_MATTER = re.compile(r"---\r?\n(.*?)^---[ \t]*$", re.S | re.M)
+
+# A licence key of a card header, with the lines of its value. Blank lines and
+# comments belong to the value only when more of it follows them.
+_LICENSE_KEYS = re.compile(
+    r"""^(["']?)license(_name|_link)?\1[ \t]*:.*\n?"""
+    r"""(?:(?:[ \t]*(?:\#.*)?\r?\n)*(?:[ \t]|-[ \t]).*\n?)*""", re.M)
 
 #: Licence ids that Hugging Face accepts in a card, from ``_HF_LICENSES_URL``.
 HF_LICENSES = frozenset("""
@@ -95,6 +113,16 @@ def _check_license(license: Optional[str], license_name: Optional[str],
             raise ValueError(
                 "licence 'other' needs license_name and license_link "
                 "(--license-name NAME --license-link URL)."
+            )
+        if not _LICENSE_NAME.fullmatch(license_name):
+            raise ValueError(
+                f"license_name {license_name!r} is not an id such as "
+                "'my-license-1.0': lower-case letters and digits, joined by '-' or '.'."
+            )
+        if not _LICENSE_LINK.fullmatch(license_link):
+            raise ValueError(
+                f"license_link {license_link!r} is not an http(s) URL without "
+                "spaces, LICENSE or LICENSE.md."
             )
     elif license_name or license_link:
         raise ValueError(
@@ -209,6 +237,45 @@ def resolve_repo_id(name: str, *, collection: str = "media-metadata",
     return f"{org}/{prefix}-{name.replace('_', '-')}"
 
 
+def _license_yaml(license: str, license_name: Optional[str],
+                  license_link: Optional[str]) -> str:
+    lines = f"license: {license}"
+    if license == "other":
+        # A JSON string is a valid YAML scalar.
+        lines += (f"\nlicense_name: {json.dumps(license_name)}"
+                  f"\nlicense_link: {json.dumps(license_link)}")
+    return lines
+
+
+def _relicense_card(card: str, license_yaml: str) -> str:
+    """Return *card* with its licence keys replaced and all else unchanged."""
+    header = _FRONT_MATTER.match(card)
+    if not header:
+        return f"---\n{license_yaml}\n---\n\n{card}"
+    kept = _LICENSE_KEYS.sub("", header.group(1))
+    return f"---\n{license_yaml}\n{kept}{card[header.end(1):]}"
+
+
+def _check_card(card: str, license: str, license_name: Optional[str],
+                license_link: Optional[str]) -> None:
+    """Raise ValueError unless a YAML parser reads the asked licence in *card*."""
+    import yaml  # installed with huggingface_hub
+
+    header = _FRONT_MATTER.match(card)
+    try:
+        data = yaml.safe_load(header.group(1)) if header else None
+    except yaml.YAMLError as exc:
+        raise ValueError(f"the header of the card does not parse, edit it first: {exc}")
+    if not isinstance(data, dict):
+        raise ValueError("the header of the card is not a set of keys, edit it first")
+    found = [data.get(k) for k in ("license", "license_name", "license_link")]
+    if found != [license, license_name, license_link]:
+        raise ValueError(
+            "the card would state another licence than the one asked for "
+            f"(license, license_name, license_link = {found}), edit its header first"
+        )
+
+
 def _make_dataset_card(name: str, repo_id: str, collection: str, n_rows: int,
                        sample: Dict[str, Any], *, license: str,
                        license_name: Optional[str] = None,
@@ -219,14 +286,6 @@ def _make_dataset_card(name: str, repo_id: str, collection: str, n_rows: int,
     fields = "\n".join(f"- `{k}`" for k in sample.keys())
     collection_url = f"https://huggingface.co/collections/LeData/{collection}"
 
-    # A JSON string is a valid YAML scalar, so free text cannot break the header.
-    license_yaml = f"license: {license}"
-    if license == "other":
-        license_yaml += (
-            f"\nlicense_name: {json.dumps(license_name, ensure_ascii=False)}"
-            f"\nlicense_link: {json.dumps(license_link, ensure_ascii=False)}"
-        )
-
     source = ""
     if source_name and source_url:
         source = f"Data from [{source_name}]({source_url}).\n\n"
@@ -236,7 +295,7 @@ def _make_dataset_card(name: str, repo_id: str, collection: str, n_rows: int,
         source += f"{attribution}\n\n"
 
     return f"""---
-{license_yaml}
+{_license_yaml(license, license_name, license_link)}
 tags:
   - {collection}
   - entity-dataset
@@ -287,7 +346,10 @@ def publish(
     ``license`` is a Hugging Face licence id, or ``"other"`` together with
     ``license_name`` and ``license_link``. It has no default: without it a push
     raises ``ValueError`` before any upload. A dry run needs no licence.
-    ``source_name``, ``source_url`` and ``attribution`` go on the dataset card.
+    ``source_name``, ``source_url`` and ``attribution`` go on a new dataset
+    card. An existing card keeps its text: only its licence keys change.
+
+    The card is uploaded before the data, so no data is up without a licence.
     """
     if license or not dry_run:
         _check_license(license, license_name, license_link)
@@ -332,10 +394,36 @@ def publish(
         print("--dry-run: skipping push.", flush=True)
         return resolved_repo_id
 
-    card_content = _make_dataset_card(
-        name, resolved_repo_id, collection, n_rows, sample[0],
-        license=license, license_name=license_name, license_link=license_link,
-        source_name=source_name, source_url=source_url, attribution=attribution,
+    if _hf_hub.file_exists(resolved_repo_id, "README.md", repo_type="dataset",
+                           token=token):
+        old = Path(_hf_hub.hf_hub_download(
+            resolved_repo_id, "README.md", repo_type="dataset", token=token))
+        card_content = _relicense_card(
+            old.read_text(encoding="utf-8"),
+            _license_yaml(license, license_name, license_link))
+        if source_name or source_url or attribution:
+            LOG.warning("%s already has a card, so source_name, source_url and "
+                        "attribution are not written; edit the card to change them",
+                        resolved_repo_id)
+    else:
+        card_content = _make_dataset_card(
+            name, resolved_repo_id, collection, n_rows, sample[0],
+            license=license, license_name=license_name, license_link=license_link,
+            source_name=source_name, source_url=source_url, attribution=attribution,
+        )
+
+    _check_card(card_content, license, license_name, license_link)
+    _hf_hub.create_repo(resolved_repo_id, repo_type="dataset", private=private,
+                        token=token, exist_ok=True)
+    # The card goes first: if its upload fails, no data is up without a licence.
+    # push_to_hub keeps the licence and the text of the card that it finds.
+    _hf_hub.upload_file(
+        path_or_fileobj=card_content.encode(),
+        path_in_repo="README.md",
+        repo_id=resolved_repo_id,
+        repo_type="dataset",
+        token=token,
+        commit_message="Update dataset card",
     )
 
     print(f"Pushing to {resolved_repo_id} (private={private}) …", flush=True)
@@ -344,16 +432,6 @@ def publish(
         private=private,
         token=token,
         commit_message=f"{name}: {n_rows:,} rows",
-    )
-
-    # Upload dataset card
-    _hf_hub.upload_file(
-        path_or_fileobj=card_content.encode(),
-        path_in_repo="README.md",
-        repo_id=resolved_repo_id,
-        repo_type="dataset",
-        token=token,
-        commit_message="Add dataset card",
     )
 
     print(f"Done. Dataset available at https://huggingface.co/datasets/{resolved_repo_id}", flush=True)

@@ -64,11 +64,62 @@ def append_rows(name: str, rows: Iterable[Dict[str, Any]], output_dir: Path) -> 
     output_dir.mkdir(parents=True, exist_ok=True)
     path = _jsonl_path(name, output_dir)
     count = 0
-    with open(path, "a", encoding="utf-8") as fh:
+    with open(path, "a", encoding="utf-8", newline="\n") as fh:
         for row in rows:
-            fh.write(json.dumps(row, ensure_ascii=False) + "\n")
+            fh.write(_line(row))
             count += 1
     return count
+
+
+def _line(row: Dict[str, Any]) -> str:
+    return json.dumps(row, ensure_ascii=False) + "\n"
+
+
+def end_last_line(name: str, output_dir: Path) -> None:
+    """Repair a JSONL file that a crash left without its last newline.
+
+    A whole last row gets its newline. A part of a row is cut off, so that the
+    next row does not join it.
+    """
+    path = _jsonl_path(name, output_dir)
+    if not path.exists() or not path.stat().st_size:
+        return
+    with open(path, "rb+") as fh:
+        fh.seek(-1, os.SEEK_END)
+        if fh.read(1) == b"\n":
+            return
+        fh.seek(0)
+        data = fh.read()
+        start = data.rfind(b"\n") + 1
+        try:
+            json.loads(data[start:])
+            fh.write(b"\n")
+        except ValueError:
+            fh.truncate(start)
+
+
+def cut_repeated_page(name: str, rows: Iterable[Dict[str, Any]], size: int,
+                      output_dir: Path) -> bool:
+    """Cut what follows byte *size* if it is the start of *rows* as JSONL.
+
+    That is the page that a run appended and then did not checkpoint. Other
+    bytes, such as the rows of another source in a shared dataset, stay.
+    """
+    path = _jsonl_path(name, output_dir)
+    if not path.exists() or path.stat().st_size <= size:
+        return False
+    page = "".join(map(_line, rows)).encode("utf-8")
+    with open(path, "rb+") as fh:
+        fh.seek(size)
+        if not page.startswith(fh.read(len(page) + 1)):
+            return False
+        fh.truncate(size)
+    return True
+
+
+def dataset_size(name: str, output_dir: Path) -> int:
+    path = _jsonl_path(name, output_dir)
+    return path.stat().st_size if path.exists() else 0
 
 
 def load_existing_ids(name: str, id_field: str, output_dir: Path) -> Set[str]:
@@ -90,6 +141,21 @@ def load_existing_ids(name: str, id_field: str, output_dir: Path) -> Set[str]:
             except Exception:
                 continue
     return seen
+
+
+def tail_ids(name: str, id_field: str, size: int, output_dir: Path) -> Set[str]:
+    """The ids of the rows that follow byte *size* of the JSONL file."""
+    ids: Set[str] = set()
+    with open(_jsonl_path(name, output_dir), "rb") as fh:
+        fh.seek(size)
+        for line in fh:
+            try:
+                val = json.loads(line).get(id_field)
+            except (ValueError, AttributeError):
+                continue
+            if val is not None and val != "":
+                ids.add(str(val))
+    return ids
 
 
 def count_rows(name: str, output_dir: Path) -> int:

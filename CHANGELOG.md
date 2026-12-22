@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.4a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.4a1) (2026-12-22)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.3a1...0.1.4a1)
+
+**Merged pull requests:**
+
+- fix: keep the licence with the data and survive a crash mid-write [\#10](https://github.com/LeMetadatarr/harvestkit/pull/10) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.3a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.3a1) (2026-12-22)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.2a1...0.1.3a1)
