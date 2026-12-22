@@ -90,6 +90,35 @@ def _random_token(text: str) -> bool:
 
 # parameters that name a position in a listing, not a credential
 _PAGING = frozenset({"page", "next", "continuation", "cursor", "scroll", "resume", "sync"})
+# names that say "secret"; the other secret words only may mean one
+_SAYS_SECRET = frozenset("""token tokens secret secrets secretkey password passwd pwd passkey
+pass passphrase auth authorization oauth bearer credential credentials jwt sig
+signature""".split())
+_SAYS_SECRET_ENDINGS = ("apikey", "accesskey", "privatekey", "token", "secret",
+                        "password", "passwd", "signature")
+
+
+def _says_secret(name: str) -> bool:
+    """Whether the name alone says that its value is a secret."""
+    if name.lower() == "key":
+        return True
+    for split in (_WORD, _CAPS_WORD):
+        words = [w.lower() for w in split.findall(name)]
+        # "api_key" is the pair "api" "key"
+        words += [a + b for a, b in zip(words, words[1:])]
+        if any(w in _SAYS_SECRET or w.endswith(_SAYS_SECRET_ENDINGS) for w in words):
+            return True
+    return False
+
+
+def _mask_path(url: str, private: bool) -> str:
+    """*url* (no query) with the credentials of its path masked."""
+    if url.startswith("/"):
+        return _mask_path("h://h" + url, private)[5:]
+    if private:
+        return re.sub(r"(://[^/?#\s'\"]+|url: )[/?#][^\s'\"]*", r"\1/***", url)
+    return re.sub(r"(?<=[^/]/)[^/?#;\s'\"()]+",
+                  lambda m: "***" if _random_token(unquote(m[0])) else m[0], url)
 
 
 def redact(text: str, private: bool = False) -> str:
@@ -101,11 +130,9 @@ def redact(text: str, private: bool = False) -> str:
         return f"{m[1]}{m[2]}=***" if secret and m[3] else m[0]
 
     text = re.sub(r"(://)[^/?#\s'\"]+@", r"\1***@", text)
-    if private:
-        return re.sub(r"(https?://[^/?#\s'\"]+|url: )[/?#][^\s'\"]*", r"\1/***", text)
-    text = re.sub(r"([?&;#])([^=&;#?/\s'\"]+)=([^&;#\s'\"]*)", param, text)
-    return re.sub(r"(?<=[^/]/)[^/?#;\s'\"()]+",
-                  lambda m: "***" if _random_token(unquote(m[0])) else m[0], text)
+    if not private:
+        text = re.sub(r"([?&;#])([^=&;#?/\s'\"]+)=([^&;#\s'\"]*)", param, text)
+    return _mask_path(text, private)
 
 
 def _may_be_secret(value: str) -> bool:
@@ -114,25 +141,44 @@ def _may_be_secret(value: str) -> bool:
     return len(value) >= 8 and not value.isdigit() and not re.fullmatch("[a-z]+", value)
 
 
-def _storable(cursor: Any, omitted: set) -> Any:
+def _left_out(name: str, value: str) -> bool:
+    """Whether the checkpoint leaves out the parameter *name*."""
+    if not value or not _secret_name(name):
+        return False
+    paging = _PAGING.intersection(w.lower() for w in _WORD.findall(name))
+    if paging:  # "pageToken" is a position, "page_password" is not
+        rest = "_".join(w for w in _WORD.findall(name)
+                        if w.lower() not in paging | {"token"})
+        return _says_secret(rest)
+    return _says_secret(name) or _may_be_secret(value)
+
+
+def _storable(cursor: Any, omitted: set, private: bool = False) -> Any:
     """A copy of *cursor* for the checkpoint and the log, without the
     credentials of its URLs. The names of what is left out go into *omitted*."""
     if isinstance(cursor, dict):
-        return {k: _storable(v, omitted) for k, v in cursor.items()}
+        return {k: _storable(v, omitted, private) for k, v in cursor.items()}
     if isinstance(cursor, list):
-        return [_storable(v, omitted) for v in cursor]
+        return [_storable(v, omitted, private) for v in cursor]
     if not isinstance(cursor, str):
         return cursor
     url, userinfo = re.subn(r"(://)[^/?#]+@", r"\1", cursor)
     if userinfo:
         omitted.add("userinfo")
     # query and fragment pieces, each after its separator
-    head, *pieces = re.split("([?#&;])", url)
+    path, *pieces = re.split("([?#&;])", url)
+    head = path
+    if "://" in path or path.startswith("/"):
+        head = _mask_path(path, private)
+        if private and url != path and head.count("/") >= 1:
+            head = _mask_path(url, private)
+            pieces = []
+        if head != path:
+            omitted.add("path")
     for separator, piece in zip(pieces[::2], pieces[1::2]):
         name, _, value = piece.partition("=")
         name = unquote_plus(name)
-        paging = _PAGING.intersection(w.lower() for w in _WORD.findall(name))
-        if not paging and _secret_name(name) and _may_be_secret(unquote_plus(value)):
+        if _left_out(name, unquote_plus(value)):
             omitted.add(name)
             continue
         # the first parameter kept after "?" takes its place
@@ -147,13 +193,13 @@ class MissingParameterError(RuntimeError):
     not add it again."""
 
 
-def _for_checkpoint(state: Dict[str, Any]) -> Dict[str, Any]:
+def _for_checkpoint(state: Dict[str, Any], private: bool = False) -> Dict[str, Any]:
     """*state* with no credential in its cursor, and with the names of the
     parameters that are left out."""
     if "cursor" not in state:
         return state
     omitted = set(state.get("omitted", ()))
-    state = {**state, "cursor": _storable(state["cursor"], omitted)}
+    state = {**state, "cursor": _storable(state["cursor"], omitted, private)}
     if omitted:
         state["omitted"] = sorted(omitted)
     return state
@@ -222,6 +268,9 @@ class Source(ABC):
     default_delay: float = 1.0
     #: Go on when the dataset holds less than the checkpoint records.
     accept_gap: bool = False
+    #: Keys sit in the URL path, so mask all that follows the host in the log,
+    #: the errors and the checkpoint.
+    private_url: bool = False
 
     def __init__(self, *, delay: Optional[float] = None) -> None:
         if not self.name:
@@ -312,7 +361,7 @@ class Source(ABC):
             LOG.warning("[%s] going on with a gap of %d rows, %d bytes",
                         self.name, lost_rows, lost_bytes)
             ckpt = {**ckpt, "total": total, "size": dataset_size(dataset, output_dir)}
-            save_checkpoint(self.name, _for_checkpoint(ckpt), output_dir)
+            save_checkpoint(self.name, _for_checkpoint(ckpt, self.private_url), output_dir)
         # A saved null cursor marks a complete harvest. A restart would append
         # every row again for a source with no id_field.
         if cursor is None and "cursor" in ckpt:
@@ -324,7 +373,7 @@ class Source(ABC):
                         " and ".join(str(f.resolve()) for f in stale))
             return total
         LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
-                 self.name, _storable(cursor, set()), total)
+                 self.name, _storable(cursor, set(), self.private_url), total)
         if ckpt.get("omitted"):
             cursor = self.restore_cursor(cursor, ckpt["omitted"])
 
@@ -346,16 +395,17 @@ class Source(ABC):
                             if r.get(self.id_field) not in (None, ""))
             # Record where this page starts before it is written.
             save_checkpoint(self.name, _for_checkpoint(
-                {**ckpt, "size": dataset_size(dataset, output_dir)}), output_dir)
+                {**ckpt, "size": dataset_size(dataset, output_dir)}, self.private_url),
+                output_dir)
 
             if fresh:
                 total += append_rows(dataset, fresh, output_dir)
             # Checkpoint the *next* cursor so a restart doesn't re-fetch this page.
             ckpt = {"cursor": next_cursor, "total": total,
                     "size": dataset_size(dataset, output_dir)}
-            save_checkpoint(self.name, _for_checkpoint(ckpt), output_dir)
+            save_checkpoint(self.name, _for_checkpoint(ckpt, self.private_url), output_dir)
             LOG.info("[%s] cursor=%r -> +%d rows (total=%d)",
-                     self.name, _storable(cursor, set()), len(fresh), total)
+                     self.name, _storable(cursor, set(), self.private_url), len(fresh), total)
 
             if limit and total >= limit:
                 LOG.info("[%s] limit %d reached", self.name, limit)

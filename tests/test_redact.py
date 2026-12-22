@@ -149,7 +149,6 @@ def checkpoint(path):
 @pytest.mark.parametrize("url", [
     "https://api.example.org/x?sort_key=name&page=2",
     "https://api.example.org/x?session=2024&page=2",
-    "https://api.example.org/x?key=12345678901&page=2",
     "https://api.example.org/x?pageToken=CAUQAA0123&page=2",
     "https://api.example.org/x#section",
 ])
@@ -261,3 +260,73 @@ def test_verbose_does_not_print_the_url_of_urllib3(tmp_path):
         server.shutdown()
     assert "client debug line" in done.stderr
     assert KEY not in done.stdout + done.stderr
+
+
+# names that say secret are left out whatever the value
+ALWAYS = ["key", "Key", "api_key", "apikey", "apiKey", "access_key", "private_key", "token",
+          "access_token", "secret", "client_secret", "password", "passwd", "pwd", "pass",
+          "passphrase", "auth", "bearer", "credential", "jwt", "sig", "signature",
+          "X-Amz-Signature", "data[api.key]"]
+# names that only hold a doubtful word go when the value can be a secret
+DOUBTFUL = ["sort_key", "app_key", "session", "session_id", "sid", "cookie"]
+ORDINARY_VALUES = ["12345678901", "hunter", "lowercaseword", "2024"]
+
+
+@pytest.mark.parametrize("value", ORDINARY_VALUES + [KEY, "1"])
+@pytest.mark.parametrize("name", ALWAYS)
+def test_a_secret_name_is_left_out_whatever_the_value(tmp_path, caplog, name, value):
+    url = f"https://api.example.org/x?page=2&{name}={value}"
+    source = Linked(url)
+    with caplog.at_level(logging.DEBUG):
+        source.run(tmp_path, limit=2)
+    assert source.asked[1] == url
+    assert checkpoint(tmp_path)["cursor"] == "https://api.example.org/x?page=2"
+    assert checkpoint(tmp_path)["omitted"] == [name]
+    assert f"{name}={value}" not in caplog.text
+    with pytest.raises(MissingParameterError):
+        Linked(url).run(tmp_path)
+
+
+@pytest.mark.parametrize("name", DOUBTFUL)
+def test_a_doubtful_name_goes_only_with_a_value_that_can_be_a_secret(tmp_path, name):
+    for n, value in enumerate(ORDINARY_VALUES + [KEY]):
+        url = f"https://api.example.org/x?{name}={value}"
+        Linked(url).run(tmp_path / str(n), limit=1)
+        stored = checkpoint(tmp_path / str(n))["cursor"]
+        assert stored == ("https://api.example.org/x" if value == KEY else url)
+
+
+TOKEN = "9f8B7c6D5e4F3a2B1c0D9e8Fq"
+
+
+@pytest.mark.parametrize("url, private, stored", [
+    (f"https://api.example.org/v1/{TOKEN}/feed?page=2", False,
+     "https://api.example.org/v1/***/feed?page=2"),
+    (f"/v1/{TOKEN}/feed", False, "/v1/***/feed"),
+    (f"/{TOKEN}", False, "/***"),
+    ("https://api.example.org/u/hunter2?page=2", True, "https://api.example.org/***"),
+    ("/u/hunter2", True, "/***"),
+])
+def test_a_key_in_the_path_stays_out_of_the_checkpoint_and_the_log(
+        tmp_path, caplog, url, private, stored):
+    source = Linked(url)
+    source.private_url = private
+    with caplog.at_level(logging.DEBUG):
+        source.run(tmp_path, limit=2)
+    assert source.asked[1] == url
+    assert checkpoint(tmp_path)["cursor"] == stored
+    assert checkpoint(tmp_path)["omitted"] == ["path"]
+    assert TOKEN not in caplog.text and "hunter2" not in caplog.text
+    again = Linked(url)
+    again.private_url = private
+    with pytest.raises(MissingParameterError, match="path"):
+        again.run(tmp_path)
+
+
+@pytest.mark.parametrize("cursor", [
+    "https://api.example.org", "https://api.example.org/games/the-9th-gate?page=2",
+    f"opaque/{TOKEN}",
+])
+def test_a_plain_cursor_is_stored_as_it_is(tmp_path, cursor):
+    Linked(cursor).run(tmp_path, limit=1)
+    assert checkpoint(tmp_path)["cursor"] == cursor and "omitted" not in checkpoint(tmp_path)
