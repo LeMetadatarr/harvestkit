@@ -87,7 +87,9 @@ of the source first. Use a
 [Hugging Face licence id](https://huggingface.co/docs/hub/repositories-licenses).
 For any other licence, pass `license="other"` with `license_name` and
 `license_link`. The source and attribution arguments are optional, and they go
-on the dataset card. The command takes the same values:
+on a new dataset card. An existing card keeps its text, and only its licence
+keys change; see [docs/dataset.md](docs/dataset.md) for the accepted forms. The
+command takes the same values:
 
 ```bash
 python -m harvestkit.publish --name tvmaze_shows --license cc-by-sa-4.0 \

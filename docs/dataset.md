@@ -20,6 +20,12 @@ warning with the full path of each file to delete to harvest again:
 `{name}_checkpoint.json`, and for a source without an `id_field` also the
 dataset file, because no deduplication stops a second copy of each row.
 
+A crash can stop a run while it writes. The next run cuts off a part of a row
+at the end of the dataset file and fetches its page again. Deduplication drops
+the repeated rows. For a source without an `id_field`, the checkpoint records
+where the page starts, and the run cuts off the copy of the page. A page that
+the upstream changed in the meantime stays twice.
+
 ## Dataset format
 
 Files are line-delimited JSON (JSONL). UTF-8 encoding. One row per upstream
@@ -111,6 +117,16 @@ A push needs a `license`, which depends on the terms of the source. Pass a
 [Hugging Face licence id](https://huggingface.co/docs/hub/repositories-licenses),
 or `license="other"` with `license_name` and `license_link`. Without a licence,
 `publish` raises `ValueError` before any upload. A dry run needs no licence.
+
+`license_name` is an id such as `my-license-1.0`, with lower-case letters and
+digits joined by `-` or `.`. `license_link` is an `http(s)` URL without spaces,
+or `LICENSE` or `LICENSE.md` for a file of that name in the dataset repo.
+
+The push uploads the card before the data. When the repo has a card, `publish`
+changes only its licence keys and keeps all else, so the text that a person
+wrote stays. The row count and the field list in the text are not updated, and
+`source_name`, `source_url` and `attribution` are not written: edit the card to
+change them.
 
 ## Worth publishing on Hugging Face?
 

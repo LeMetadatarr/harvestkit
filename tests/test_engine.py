@@ -382,3 +382,57 @@ def test_dataset_name_decouples_output_file_from_checkpoint(tmp_path):
     # ...while the checkpoint is keyed by the scraper name
     assert (tmp_path / "topup_checkpoint.json").exists()
     assert load_checkpoint("topup", tmp_path)["cursor"] is None
+
+
+class _TwoPages(Source):
+    name = "two_pages"
+    default_delay = 0.0
+
+    def fetch(self, cursor):
+        if cursor == 0:
+            return [{"id": "1"}, {"id": "2"}], 1
+        return [{"id": "3", "t": "caf\u00e9"}, {"id": "4"}], None
+
+
+def _crash_after_page_two(monkeypatch, tmp_path, source):
+    """Run *source* and stop it before it checkpoints its second page."""
+    import harvestkit.engine as engine
+    real = engine.save_checkpoint
+
+    def save(name, state, output_dir):
+        if state.get("cursor", 0) is None:
+            raise KeyboardInterrupt
+        real(name, state, output_dir)
+
+    monkeypatch.setattr(engine, "save_checkpoint", save)
+    with pytest.raises(KeyboardInterrupt):
+        source().run(tmp_path)
+    monkeypatch.setattr(engine, "save_checkpoint", real)
+
+
+@pytest.mark.parametrize("id_field, lost", [
+    ("id", 0), ("id", 3), ("", 0), ("", 3), ("", 14),
+    ("id", 16), ("", 16),  # 16 bytes from the end is inside the two-byte letter
+])
+def test_resume_after_a_crash_has_each_row_once(tmp_path, monkeypatch, id_field, lost):
+    class _Source(_TwoPages):
+        pass
+
+    _Source.id_field = id_field
+    _crash_after_page_two(monkeypatch, tmp_path, _Source)
+    path = tmp_path / "two_pages.jsonl"
+    data = path.read_bytes()
+    path.write_bytes(data[:len(data) - lost])
+
+    assert _Source().run(tmp_path) == 4
+    assert [r["id"] for r in _read_rows(tmp_path, "two_pages")] == ["1", "2", "3", "4"]
+
+
+def test_resume_keeps_the_rows_of_another_source_in_the_dataset(tmp_path, monkeypatch):
+    _crash_after_page_two(monkeypatch, tmp_path, _TwoPages)
+    with open(tmp_path / "two_pages.jsonl", "a") as fh:
+        fh.write('{"id": "other"}\n')
+
+    _TwoPages().run(tmp_path)
+
+    assert {"id": "other"} in _read_rows(tmp_path, "two_pages")

@@ -40,7 +40,10 @@ from harvestkit.checkpoint import (
     _jsonl_path,
     append_rows,
     count_rows,
+    cut_repeated_page,
+    dataset_size,
     default_output_dir,
+    end_last_line,
     load_checkpoint,
     load_existing_ids,
     save_checkpoint,
@@ -130,6 +133,7 @@ class Source(ABC):
         # Checkpoint is keyed by `name`; the JSONL dataset by `dataset`.
         ckpt = load_checkpoint(self.name, output_dir)
         cursor = ckpt.get("cursor", self.initial_cursor())
+        end_last_line(dataset, output_dir)
         seen = (load_existing_ids(dataset, self.id_field, output_dir)
                 if self.id_field else set())
         # Exposed for fetch() overrides that need the full persisted id set
@@ -170,11 +174,23 @@ class Source(ABC):
             else:
                 fresh = list(rows)
 
+            if not self.id_field:
+                # No id can drop a page that is written twice. Cut the copy that
+                # a crash left, then record where this page starts.
+                if "size" in ckpt and cut_repeated_page(dataset, fresh, ckpt["size"],
+                                                        output_dir):
+                    total = count_rows(dataset, output_dir)
+                save_checkpoint(self.name,
+                                {**ckpt, "size": dataset_size(dataset, output_dir)},
+                                output_dir)
+
             if fresh:
                 total += append_rows(dataset, fresh, output_dir)
             # Checkpoint the *next* cursor so a restart doesn't re-fetch this page.
-            save_checkpoint(self.name, {"cursor": next_cursor, "total": total},
-                            output_dir)
+            ckpt = {"cursor": next_cursor, "total": total}
+            if not self.id_field:
+                ckpt["size"] = dataset_size(dataset, output_dir)
+            save_checkpoint(self.name, ckpt, output_dir)
             LOG.info("[%s] cursor=%r -> +%d rows (total=%d)",
                      self.name, cursor, len(fresh), total)
 

@@ -5,6 +5,7 @@ No network: fakes replace the ``datasets`` and ``huggingface_hub`` modules.
 from __future__ import annotations
 
 import json
+import logging
 import sys
 import types
 
@@ -66,11 +67,19 @@ def hub(tmp_path, monkeypatch):
     def upload_file(*, path_or_fileobj, path_in_repo, **kw):
         calls.files[path_in_repo] = path_or_fileobj.decode()
 
+    def hf_hub_download(repo_id, filename, **kw):
+        path = tmp_path / "remote-card"
+        path.write_text(calls.files[filename], encoding="utf-8")
+        return str(path)
+
     monkeypatch.setattr(publish_module, "_import_deps", lambda: None)
     monkeypatch.setattr(publish_module, "_datasets", types.SimpleNamespace(
         Dataset=FakeDataset, Features=dict, Value=str, Sequence=list))
     monkeypatch.setattr(publish_module, "_hf_hub",
-                        types.SimpleNamespace(upload_file=upload_file))
+                        types.SimpleNamespace(
+                            upload_file=upload_file, hf_hub_download=hf_hub_download,
+                            create_repo=lambda repo_id, **kw: None,
+                            file_exists=lambda repo_id, filename, **kw: filename in calls.files))
     monkeypatch.setitem(sys.modules, "pyarrow", types.ModuleType("pyarrow"))
     (tmp_path / "shows.jsonl").write_text(json.dumps({"title": "A"}) + "\n")
     return calls
@@ -101,11 +110,11 @@ def test_card_states_the_chosen_license_and_the_source(hub):
 
 def test_other_license_puts_name_and_link_on_the_card(hub):
     publish_dataset("shows", output_dir=hub.dir, license="other",
-                    license_name="Terms: no resale",
+                    license_name="no-resale-1.0",
                     license_link="https://example.test/terms")
     assert _header(hub.files["README.md"])[:3] == [
         "license: other",
-        'license_name: "Terms: no resale"',
+        'license_name: "no-resale-1.0"',
         'license_link: "https://example.test/terms"',
     ]
 
@@ -133,13 +142,62 @@ def test_dry_run_needs_no_license(hub):
 def test_command_passes_license_and_source(hub, monkeypatch):
     monkeypatch.setattr(sys, "argv", [
         "publish", "--name", "shows", "--output", str(hub.dir),
-        "--license", "other", "--license-name", "Terms",
+        "--license", "other", "--license-name", "terms",
         "--license-link", "https://example.test/terms",
         "--source-name", "Example", "--source-url", "https://example.test",
         "--attribution", "Data by Example."])
     main()
     card = hub.files["README.md"]
-    assert _header(card)[:3] == ["license: other", 'license_name: "Terms"',
+    assert _header(card)[:3] == ["license: other", 'license_name: "terms"',
                                  'license_link: "https://example.test/terms"']
     assert "Data from [Example](https://example.test)." in card
     assert "Data by Example." in card
+
+
+def test_failed_card_upload_leaves_no_data_up(hub, monkeypatch):
+    def fail(**kw):
+        raise OSError("upload failed")
+
+    monkeypatch.setattr(publish_module._hf_hub, "upload_file", fail)
+    with pytest.raises(OSError):
+        publish_dataset("shows", output_dir=hub.dir, license="mit")
+    assert hub.pushed == []
+
+
+EDITED = """---
+license:
+- cc0-1.0
+license_name: old
+license_link: https://example.test/old
+tags:
+- mine
+---
+
+# Edited by a person
+
+license: this line is text
+"""
+
+
+def test_update_keeps_the_text_of_an_edited_card(hub, caplog):
+    hub.files["README.md"] = EDITED
+    publish_dataset("shows", output_dir=hub.dir, license="mit", source_name="TVmaze")
+    assert hub.files["README.md"] == (
+        "---\nlicense: mit\ntags:\n- mine\n---\n\n"
+        "# Edited by a person\n\nlicense: this line is text\n")
+    assert [r for r in caplog.records if r.levelno == logging.WARNING]
+
+
+@pytest.mark.parametrize("name, link", [
+    ("   ", "https://example.test/terms"),
+    ("terms", "   "),
+    ("ter\x7fms", "https://example.test/terms"),
+    ("ter\u2028ms", "https://example.test/terms"),
+    ("Terms: no resale", "https://example.test/terms"),
+    ("terms", "https://example.test/\x7f"),
+])
+def test_other_license_rejects_a_malformed_name_or_link(hub, name, link):
+    with pytest.raises(ValueError, match="license_(name|link)"):
+        publish_dataset("shows", output_dir=hub.dir, license="other",
+                        license_name=name, license_link=link)
+    assert hub.files == {}
