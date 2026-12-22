@@ -1,7 +1,13 @@
 """A failed request keeps its credential out of the log and the exception."""
 import json
 import logging
+import os
+import subprocess
+import sys
+import threading
 import traceback
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from pathlib import Path
 
 import pytest
 import requests
@@ -209,3 +215,49 @@ def test_an_old_checkpoint_with_a_key_resumes_and_is_cleaned(tmp_path, caplog):
         source.run(tmp_path, limit=1)
     assert source.asked == [old]
     assert KEY not in path.read_text() + caplog.text
+
+
+VERBOSE_CLIENT = """
+import logging, sys
+from harvestkit import PaginatedJSONSource, run_cli
+
+
+class Client(PaginatedJSONSource):
+    name = "verbose_probe"
+    default_delay = 0.0
+
+    def initial_cursor(self):
+        return sys.argv[1]
+
+    def fetch(self, cursor):
+        logging.getLogger(__name__).debug("client debug line")
+        return [self.get_json(cursor)], None
+
+
+run_cli(Client, ["-v", "--output", sys.argv[2]])
+"""
+
+
+def test_verbose_does_not_print_the_url_of_urllib3(tmp_path):
+    class Handler(BaseHTTPRequestHandler):
+        def do_GET(self):
+            self.send_response(200)
+            self.end_headers()
+            self.wfile.write(b"{}")
+
+        def log_message(self, *args):
+            pass
+
+    server = HTTPServer(("127.0.0.1", 0), Handler)
+    threading.Thread(target=server.serve_forever, daemon=True).start()
+    script = tmp_path / "client.py"
+    script.write_text(VERBOSE_CLIENT)
+    url = f"http://127.0.0.1:{server.server_port}/x?api_key={KEY}"
+    env = {**os.environ, "PYTHONPATH": str(Path(__file__).parents[1]), "NO_PROXY": "*"}
+    try:
+        done = subprocess.run([sys.executable, str(script), url, str(tmp_path)], env=env,
+                              capture_output=True, text=True, timeout=60, check=True)
+    finally:
+        server.shutdown()
+    assert "client debug line" in done.stderr
+    assert KEY not in done.stdout + done.stderr

@@ -90,6 +90,10 @@ if __name__ == "__main__":
     run_cli(TVMazeShows)
 ```
 
+`-v` of `run_cli` shows the debug lines of `harvestkit` and of your package only,
+because those of `urllib3` and `curl_cffi` print each URL with its key. If you
+set up logging without `run_cli`, keep those two loggers above `DEBUG`.
+
 Run from the command line:
 
 ```bash

@@ -628,9 +628,14 @@ def run_cli(source_cls: type, argv: Optional[List[str]] = None) -> int:
     source_cls.add_cli_arguments(ap)
     args = ap.parse_args(argv)
     logging.basicConfig(
-        level=logging.DEBUG if args.verbose else logging.INFO,
+        level=logging.INFO,
         format="%(asctime)s %(name)s %(levelname)s %(message)s",
     )
+    if args.verbose:
+        # not the root: the DEBUG lines of urllib3 and curl_cffi print full URLs
+        package = source_cls.__module__.partition(".")[0]
+        for name in (LOG.name, "harvestkit", package):
+            logging.getLogger(name).setLevel(logging.DEBUG)
     source = source_cls(delay=args.delay)
     source.accept_gap = args.accept_gap
     source.configure(args)
