@@ -34,6 +34,7 @@ import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
+from urllib.parse import unquote, unquote_plus
 
 from harvestkit.checkpoint import (
     Throttle,
@@ -49,22 +50,85 @@ from harvestkit.checkpoint import (
 
 LOG = logging.getLogger("metadatarr.scrapers")
 
-_SECRET_PARAM = re.compile(
-    r"([?&](?:[\w.-]*(?:api[_-]?key|token|secret|passw(?:or)?d|passkey)"
-    r"|key|pwd|sig|signature|auth|authorization)=)[^&#\s'\"]+", re.IGNORECASE)
-_USERINFO = re.compile(r"(://)[^/?#\s'\"]+@")
-_SECRET_HEADER = re.compile(r"auth|cookie|key|token|secret|passw", re.IGNORECASE)
+_SECRET_HEADER = re.compile(r"auth|cookie|key|token|secret|passw|session", re.IGNORECASE)
+_SECRET_WORDS = frozenset("""key keys apikey accesskey secretkey appkey authkey consumerkey
+privatekey clientkey userkey token tokens secret secrets password passwd pwd passkey auth
+authorization oauth credential credentials jwt sig signature session sid cookie""".split())
+_SECRET_ENDINGS = ("apikey", "token", "secret", "password", "passwd", "signature",
+                   "sessionid", "sessid")
+_WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+")
+_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
 
 
-def redact(text: str) -> str:
-    """*text* with credential query parameters and URL userinfo masked."""
-    return _USERINFO.sub(r"\1***@", _SECRET_PARAM.sub(r"\1***", text))
+def _secret_name(name: str | bytes) -> bool:
+    """Whether a parameter, header or field called *name* holds a credential.
+    The name is split into words at punctuation, digits and capitals."""
+    if isinstance(name, bytes):
+        name = name.decode("latin-1")
+    return any(
+        w in _SECRET_WORDS or w.endswith(_SECRET_ENDINGS)
+        for w in (word.lower() for word in _WORD.findall(name)))
 
 
-def _redact_exception(exc: Exception) -> None:
+def _random_token(text: str) -> bool:
+    """Whether *text* looks like a generated token: a UUID, or a long run that
+    mixes letters and digits."""
+    def mixed(run: str) -> bool:
+        return any(c.isdigit() for c in run) and any(c.isalpha() for c in run)
+
+    return bool(_UUID.search(text)
+                or any(len(run) >= 16 and mixed(run) for run in re.split(r"[^A-Za-z0-9]+", text))
+                or (len(text) >= 24 and mixed(text)
+                    and any(c.isupper() for c in text) and any(c.islower() for c in text)))
+
+
+# parameters that name a position in a listing, not a credential
+_PAGING = frozenset({"page", "next", "continuation", "cursor", "scroll", "resume", "sync"})
+
+
+def redact(text: str, private: bool = False) -> str:
+    """*text* with the credentials of the URLs in it masked: userinfo, secret
+    parameters and token-like path segments. *private* masks all that follows
+    the host."""
+    def param(m: re.Match) -> str:
+        secret = _secret_name(unquote_plus(m[2])) or _random_token(m[3])
+        return f"{m[1]}{m[2]}=***" if secret and m[3] else m[0]
+
+    text = re.sub(r"(://)[^/?#\s'\"]+@", r"\1***@", text)
+    if private:
+        return re.sub(r"(https?://[^/?#\s'\"]+|url: )[/?#][^\s'\"]*", r"\1/***", text)
+    text = re.sub(r"([?&;#])([^=&;#?/\s'\"]+)=([^&;#\s'\"]*)", param, text)
+    return re.sub(r"(?<=[^/]/)[^/?#;\s'\"()]+",
+                  lambda m: "***" if _random_token(unquote(m[0])) else m[0], text)
+
+
+def _storable(cursor: Any) -> Any:
+    """*cursor* without the credentials of the URLs in it, for the checkpoint.
+    Paging parameters such as ``pageToken`` stay."""
+    if isinstance(cursor, dict):
+        return {k: _storable(v) for k, v in cursor.items()}
+    if isinstance(cursor, list):
+        return [_storable(v) for v in cursor]
+    if not isinstance(cursor, str) or "?" not in cursor:
+        return cursor
+    base, _, query = cursor.partition("?")
+    kept = []
+    for piece in re.split("[&;]", query):
+        name = unquote_plus(piece.partition("=")[0])
+        paging = _PAGING.intersection(w.lower() for w in _WORD.findall(name))
+        if paging or not _secret_name(name):
+            kept.append(piece)
+    base = re.sub(r"(://)[^/?#]+@", r"\1", base)
+    return f"{base}?{'&'.join(kept)}" if kept else base
+
+
+def _redact_exception(exc: Exception, private: bool = False) -> None:
     """Remove credentials from *exc* itself, so that its text, its traceback and
     its ``request`` and ``response`` are safe to log."""
-    exc.args = (redact(str(exc)),)
+    exc.args = (redact(str(exc), private),)
+    if isinstance(exc, OSError) and exc.strerror is not None:
+        # it prints these instead of args
+        del exc.errno, exc.strerror, exc.filename, exc.filename2
     # the chained transport errors quote the URL too
     exc.__cause__ = exc.__context__ = None
     response = getattr(exc, "response", None)
@@ -72,19 +136,19 @@ def _redact_exception(exc: Exception) -> None:
     for resp in [response, *getattr(response, "history", [])]:
         if resp is None:
             continue
-        resp.url = redact(resp.url or "")
+        resp.url = redact(resp.url or "", private)
         for name in list(resp.headers):
             if name.lower() == "location":
-                resp.headers[name] = redact(resp.headers[name])
-            elif _SECRET_HEADER.search(name):
+                resp.headers[name] = redact(resp.headers[name], private)
+            elif _secret_name(name) or _SECRET_HEADER.search(name):
                 resp.headers[name] = "***"
         requests_sent.append(resp.request)
     for req in requests_sent:
         if req is None:
             continue
-        req.url = redact(req.url or "")
+        req.url = redact(req.url or "", private)
         for name in list(req.headers):
-            if _SECRET_HEADER.search(name):
+            if _secret_name(name) or _SECRET_HEADER.search(name):
                 req.headers[name] = "***"
         req._cookies = None
 
@@ -187,11 +251,13 @@ class Source(ABC):
                         "again, delete %s", self.name, total,
                         " and ".join(str(f.resolve()) for f in stale))
             return total
-        LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
-                 self.name, cursor, total)
+        LOG.info("[%s] resuming: cursor=%s, %d rows already collected",
+                 self.name, redact(repr(cursor)), total)
 
         while True:
             rows, next_cursor = self.fetch(cursor)
+            # the source adds its key at each request, so none is kept
+            cursor, next_cursor = _storable(cursor), _storable(next_cursor)
 
             if self.id_field:
                 fresh = []
@@ -244,6 +310,9 @@ class _HttpMixin:
     user_agent: str = "harvestkit/1.0 (+https://github.com/LeMetadatarr/harvestkit)"
     accept: str = "application/json"
     timeout: int = 30
+    #: Set when the key is part of the path and does not look random: errors
+    #: then show only the host.
+    private_url: bool = False
     #: Network retries per request before giving up. Backoff is linear:
     #: ``backoff_base * attempt`` seconds.
     max_retries: int = 4
@@ -272,7 +341,7 @@ class _HttpMixin:
                 r.raise_for_status()
                 return r
             except Exception as exc:  # network/HTTP error — retry with backoff
-                _redact_exception(exc)
+                _redact_exception(exc, self.private_url)
                 last_exc = exc
                 if attempt < self.max_retries:
                     wait = self.backoff_base * attempt

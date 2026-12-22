@@ -1,11 +1,12 @@
 """A failed request keeps its credential out of the log and the exception."""
+import json
 import logging
 import traceback
 
 import pytest
 import requests
 
-from harvestkit.engine import PaginatedJSONSource
+from harvestkit.engine import PaginatedJSONSource, redact
 
 KEY = "DUMMYSECRET123"
 
@@ -52,3 +53,95 @@ def test_no_credential_in_log_or_exception(caplog, status, name):
         text += [exc.response.url, repr(dict(exc.response.headers))]
     assert not [t for t in text if KEY in t]
     assert "page=1" in str(exc) and "retrying" in caplog.text
+
+
+SECRET_NAMES = [
+    "api_key", "apikey", "apiKey", "APIKey", "key", "access_key", "app_key", "auth_key",
+    "consumer_key", "token", "access_token", "access_token[]", "data[api.key]", "secret",
+    "client_secret", "password", "passwd", "pwd", "auth", "oauth", "credential",
+    "credentials", "jwt", "sig", "signature", "X-Amz-Signature", "session", "sid",
+    "session_id", "sessionid", "jsessionid", "X-Api-Key",
+]
+PLAIN_NAMES = ["page", "monkey", "keyboard", "donkey_id", "author", "design", "q", "offset"]
+
+
+@pytest.mark.parametrize("name", SECRET_NAMES)
+@pytest.mark.parametrize("template", ["?{}=", "?a=1;{}=", "#{}=", "/x;{}="])
+def test_a_secret_name_is_masked(name, template):
+    text = redact("https://api.example.org/x" + template.format(name) + KEY)
+    assert KEY not in text and "***" in text
+
+
+@pytest.mark.parametrize("name", PLAIN_NAMES)
+def test_a_plain_name_stays(name):
+    url = f"https://api.example.org/x?{name}=value"
+    assert redact(url) == url
+
+
+@pytest.mark.parametrize("path, token", [
+    ("/v1/9f8b7c6d5e4f3a2b1c0d9e8f/feed", "9f8b7c6d5e4f3a2b1c0d9e8f"),
+    ("/123e4567-e89b-12d3-a456-426614174000", "426614174000"),
+    ("/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/getMe", "AAHdqTcvCH1vG"),
+])
+def test_a_token_in_the_path_is_masked(path, token):
+    assert token not in redact("GET https://api.example.org" + path + " failed")
+
+
+def test_a_private_url_shows_only_the_host(caplog):
+    source = Source()
+    source.private_url = True
+    source.session().mount("https://", Refuse(401))
+    with pytest.raises(requests.HTTPError) as info:
+        source.get_json("https://api.example.org/u/hunter2")
+    assert "hunter2" not in str(info.value) + caplog.text
+
+
+def test_an_os_error_with_two_arguments(monkeypatch, caplog):
+    source = Source()
+
+    def get(url, **kwargs):
+        raise OSError(5, f"cannot read {url}?api_key={KEY}")
+
+    monkeypatch.setattr(source.session(), "get", get)
+    with pytest.raises(OSError) as info:
+        source.get_json("https://api.example.org/x")
+    assert KEY not in str(info.value) + caplog.text
+
+
+class Linked(PaginatedJSONSource):
+    """Follows next-page URLs, which the service returns with the key."""
+
+    name = "linked_probe"
+    default_delay = 0.0
+    asked: list
+
+    def initial_cursor(self):
+        return "https://api.example.org/x?page=1"
+
+    def fetch(self, cursor):
+        self.asked.append(cursor)
+        page = len(self.asked)
+        following = f"https://api.example.org/x?pageToken=t{page}&api_key={KEY}"
+        return [{"n": page}], following if page < 3 else None
+
+
+def test_the_checkpoint_and_log_hold_no_key(tmp_path, caplog):
+    first = Linked()
+    first.asked = []
+    with caplog.at_level(logging.DEBUG):
+        first.run(tmp_path, limit=2)
+    saved = (tmp_path / "linked_probe_checkpoint.json").read_text()
+    assert KEY not in saved + caplog.text
+    assert json.loads(saved)["cursor"] == "https://api.example.org/x?pageToken=t2"
+
+
+def test_an_old_checkpoint_with_a_key_resumes_and_is_cleaned(tmp_path, caplog):
+    old = f"https://api.example.org/x?pageToken=t1&api_key={KEY}"
+    path = tmp_path / "linked_probe_checkpoint.json"
+    path.write_text(json.dumps({"cursor": old, "total": 0}))
+    source = Linked()
+    source.asked = []
+    with caplog.at_level(logging.DEBUG):
+        source.run(tmp_path, limit=1)
+    assert source.asked == [old]
+    assert KEY not in path.read_text() + caplog.text
