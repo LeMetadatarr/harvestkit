@@ -96,8 +96,21 @@ Publish the resulting JSONL to Hugging Face:
 ```python
 from harvestkit import publish
 
-publish("tvmaze_shows", collection="media-metadata", org="LeData")
+publish(
+    "tvmaze_shows",
+    license="cc-by-sa-4.0",
+    source_name="TVmaze",
+    source_url="https://www.tvmaze.com",
+    attribution="Data provided by TVmaze.com, licensed under CC BY-SA 4.0.",
+    collection="media-metadata",
+    org="LeData",
+)
 ```
+
+A push needs a `license`, which depends on the terms of the source. Pass a
+[Hugging Face licence id](https://huggingface.co/docs/hub/repositories-licenses),
+or `license="other"` with `license_name` and `license_link`. Without a licence,
+`publish` raises `ValueError` before any upload. A dry run needs no licence.
 
 ## Worth publishing on Hugging Face?
 
