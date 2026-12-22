@@ -15,9 +15,10 @@ cursor and total row count so the run can resume after interruption. The repo
 also includes `harvestkit.publish`, which pushes the JSONL file to Hugging Face
 Datasets.
 
-A run of a complete harvest returns at once and fetches nothing. To harvest
-again, delete `{name}_checkpoint.json`. A source without an `id_field` has no
-deduplication, so delete its `{name}.jsonl` too.
+A run of a complete harvest returns at once and fetches nothing. It logs a
+warning with the full path of each file to delete to harvest again:
+`{name}_checkpoint.json`, and for a source without an `id_field` also the
+dataset file, because no deduplication stops a second copy of each row.
 
 ## Dataset format
 

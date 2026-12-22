@@ -7,6 +7,8 @@ advance, limit, short-page termination) is checked deterministically.
 from __future__ import annotations
 
 import json
+import logging
+from pathlib import Path
 
 import pytest
 
@@ -82,6 +84,30 @@ def test_resume_skips_already_written_rows(tmp_path):
     ids = [r["id"] for r in rows]
     assert ids == ["1", "2", "3", "4", "5", "6"]
     assert len(ids) == len(set(ids))
+
+
+@pytest.mark.parametrize("id_field", ["id", ""])
+def test_complete_harvest_warns_with_the_files_to_delete(tmp_path, monkeypatch, caplog, id_field):
+    class _Once(Source):
+        name = "once"
+        dataset_name = "shared"
+        default_delay = 0.0
+
+        def fetch(self, cursor):
+            return [{"id": "1"}], None
+
+    _Once.id_field = id_field
+    monkeypatch.chdir(tmp_path)
+    _Once().run(Path("out"))
+    caplog.clear()
+
+    _Once().run(Path("out"))
+
+    [warning] = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
+    checkpoint = str(tmp_path / "out" / "once_checkpoint.json")
+    dataset = str(tmp_path / "out" / "shared.jsonl")
+    assert checkpoint in warning
+    assert (dataset in warning) is (not id_field)
 
 
 @pytest.mark.parametrize("id_field", ["id", ""])
