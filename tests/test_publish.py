@@ -10,6 +10,7 @@ import sys
 import types
 
 import pytest
+import yaml
 
 from harvestkit import publish as publish_dataset
 from harvestkit.publish import COLLECTIONS, main, resolve_repo_id
@@ -83,6 +84,10 @@ def hub(tmp_path, monkeypatch):
     monkeypatch.setitem(sys.modules, "pyarrow", types.ModuleType("pyarrow"))
     (tmp_path / "shows.jsonl").write_text(json.dumps({"title": "A"}) + "\n")
     return calls
+
+
+def _header_text(card):
+    return card.split("---\n")[1]
 
 
 def _header(card):
@@ -201,3 +206,31 @@ def test_other_license_rejects_a_malformed_name_or_link(hub, name, link):
         publish_dataset("shows", output_dir=hub.dir, license="other",
                         license_name=name, license_link=link)
     assert hub.files == {}
+
+
+@pytest.mark.parametrize("header", [
+    '"license": cc0-1.0\n',
+    "license : cc0-1.0\n",
+    "'license_name' : old\n",
+    "license:\n# why\n\n- cc0-1.0\n  # more\n- apache-2.0\ntags:\n- mine\n",
+])
+def test_no_old_licence_survives_an_update(hub, header):
+    hub.files["README.md"] = f"---\n{header}---\n\nText\n"
+    publish_dataset("shows", output_dir=hub.dir, license="mit")
+    data = yaml.safe_load(_header_text(hub.files["README.md"]))
+    assert data.pop("tags", ["mine"]) == ["mine"]
+    assert data == {"license": "mit"}
+
+
+@pytest.mark.parametrize("header", [
+    "{license: cc0-1.0}\n",
+    "? license\n: cc0-1.0\n",
+    "tags: [unclosed\n",
+])
+def test_a_card_that_would_state_another_licence_stops_before_any_upload(hub, header):
+    card = f"---\n{header}---\n\nText\n"
+    hub.files["README.md"] = card
+    with pytest.raises(ValueError, match="edit"):
+        publish_dataset("shows", output_dir=hub.dir, license="mit")
+    assert hub.pushed == []
+    assert hub.files == {"README.md": card}

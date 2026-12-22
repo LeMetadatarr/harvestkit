@@ -64,8 +64,14 @@ _HF_LICENSES_URL = "https://huggingface.co/docs/hub/repositories-licenses"
 _LICENSE_NAME = re.compile(r"[a-z0-9]+([.-][a-z0-9]+)*")
 _LICENSE_LINK = re.compile(r"https?://[!-~]+|LICENSE(\.md)?")
 
-# A licence key of a card header, with the lines of its value.
-_LICENSE_KEYS = re.compile(r"^license(_name|_link)?:.*\n?((?:[ \t]|- ).*\n?)*", re.M)
+# The YAML header of a card.
+_FRONT_MATTER = re.compile(r"---\r?\n(.*?)^---[ \t]*$", re.S | re.M)
+
+# A licence key of a card header, with the lines of its value. Blank lines and
+# comments belong to the value only when more of it follows them.
+_LICENSE_KEYS = re.compile(
+    r"""^(["']?)license(_name|_link)?\1[ \t]*:.*\n?"""
+    r"""(?:(?:[ \t]*(?:\#.*)?\r?\n)*(?:[ \t]|-[ \t]).*\n?)*""", re.M)
 
 #: Licence ids that Hugging Face accepts in a card, from ``_HF_LICENSES_URL``.
 HF_LICENSES = frozenset("""
@@ -243,11 +249,31 @@ def _license_yaml(license: str, license_name: Optional[str],
 
 def _relicense_card(card: str, license_yaml: str) -> str:
     """Return *card* with its licence keys replaced and all else unchanged."""
-    header = re.match(r"---\r?\n(.*?)^---[ \t]*$", card, re.S | re.M)
+    header = _FRONT_MATTER.match(card)
     if not header:
         return f"---\n{license_yaml}\n---\n\n{card}"
     kept = _LICENSE_KEYS.sub("", header.group(1))
     return f"---\n{license_yaml}\n{kept}{card[header.end(1):]}"
+
+
+def _check_card(card: str, license: str, license_name: Optional[str],
+                license_link: Optional[str]) -> None:
+    """Raise ValueError unless a YAML parser reads the asked licence in *card*."""
+    import yaml  # installed with huggingface_hub
+
+    header = _FRONT_MATTER.match(card)
+    try:
+        data = yaml.safe_load(header.group(1)) if header else None
+    except yaml.YAMLError as exc:
+        raise ValueError(f"the header of the card does not parse, edit it first: {exc}")
+    if not isinstance(data, dict):
+        raise ValueError("the header of the card is not a set of keys, edit it first")
+    found = [data.get(k) for k in ("license", "license_name", "license_link")]
+    if found != [license, license_name, license_link]:
+        raise ValueError(
+            "the card would state another licence than the one asked for "
+            f"(license, license_name, license_link = {found}), edit its header first"
+        )
 
 
 def _make_dataset_card(name: str, repo_id: str, collection: str, n_rows: int,
@@ -368,8 +394,6 @@ def publish(
         print("--dry-run: skipping push.", flush=True)
         return resolved_repo_id
 
-    _hf_hub.create_repo(resolved_repo_id, repo_type="dataset", private=private,
-                        token=token, exist_ok=True)
     if _hf_hub.file_exists(resolved_repo_id, "README.md", repo_type="dataset",
                            token=token):
         old = Path(_hf_hub.hf_hub_download(
@@ -388,6 +412,9 @@ def publish(
             source_name=source_name, source_url=source_url, attribution=attribution,
         )
 
+    _check_card(card_content, license, license_name, license_link)
+    _hf_hub.create_repo(resolved_repo_id, repo_type="dataset", private=private,
+                        token=token, exist_ok=True)
     # The card goes first: if its upload fails, no data is up without a licence.
     # push_to_hub keeps the licence and the text of the card that it finds.
     _hf_hub.upload_file(

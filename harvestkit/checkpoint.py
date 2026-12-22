@@ -143,6 +143,21 @@ def load_existing_ids(name: str, id_field: str, output_dir: Path) -> Set[str]:
     return seen
 
 
+def tail_ids(name: str, id_field: str, size: int, output_dir: Path) -> Set[str]:
+    """The ids of the rows that follow byte *size* of the JSONL file."""
+    ids: Set[str] = set()
+    with open(_jsonl_path(name, output_dir), "rb") as fh:
+        fh.seek(size)
+        for line in fh:
+            try:
+                val = json.loads(line).get(id_field)
+            except (ValueError, AttributeError):
+                continue
+            if val is not None and val != "":
+                ids.add(str(val))
+    return ids
+
+
 def count_rows(name: str, output_dir: Path) -> int:
     path = _jsonl_path(name, output_dir)
     if not path.exists():

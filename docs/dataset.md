@@ -26,6 +26,11 @@ the repeated rows. For a source without an `id_field`, the checkpoint records
 where the page starts, and the run cuts off the copy of the page. A page that
 the upstream changed in the meantime stays twice.
 
+A dataset that holds fewer rows or bytes than its checkpoint records stops the
+run with an error, also after a complete harvest. To start again, delete the
+dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`, or
+set `accept_gap = True` on the source.
+
 ## Dataset format
 
 Files are line-delimited JSON (JSONL). UTF-8 encoding. One row per upstream
@@ -124,9 +129,10 @@ or `LICENSE` or `LICENSE.md` for a file of that name in the dataset repo.
 
 The push uploads the card before the data. When the repo has a card, `publish`
 changes only its licence keys and keeps all else, so the text that a person
-wrote stays. The row count and the field list in the text are not updated, and
-`source_name`, `source_url` and `attribution` are not written: edit the card to
-change them.
+wrote stays. It reads the header as YAML before any upload, and raises when the
+header does not parse or states another licence. The row count and the field
+list in the text are not updated, and `source_name`, `source_url` and
+`attribution` are not written: edit the card to change them.
 
 ## Worth publishing on Hugging Face?
 
