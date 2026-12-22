@@ -53,11 +53,15 @@ LOG = logging.getLogger("metadatarr.scrapers")
 _SECRET_HEADER = re.compile(r"auth|cookie|key|token|secret|passw|session", re.IGNORECASE)
 _SECRET_WORDS = frozenset("""key keys apikey accesskey secretkey appkey authkey consumerkey
 privatekey clientkey userkey token tokens secret secrets password passwd pwd passkey auth
-authorization oauth credential credentials jwt sig signature session sid cookie""".split())
+authorization oauth credential credentials jwt sig signature session sid cookie pass passphrase
+bearer""".split())
 _SECRET_ENDINGS = ("apikey", "token", "secret", "password", "passwd", "signature",
                    "sessionid", "sessid")
 _WORD = re.compile(r"[A-Z]+(?=[A-Z][a-z])|[A-Z]?[a-z]+|[A-Z]+")
-_UUID = re.compile(r"[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}", re.IGNORECASE)
+# the other reading of a run of capitals: APIkey is API + key
+_CAPS_WORD = re.compile(r"[A-Z]+(?=[a-z])|[a-z]+|[A-Z]+")
+_TOKEN = re.compile(r"[A-Za-z0-9]{24,}={0,2}")
+_HEX = re.compile(r"[0-9A-Fa-f]+")
 
 
 def _secret_name(name: str | bytes) -> bool:
@@ -67,19 +71,17 @@ def _secret_name(name: str | bytes) -> bool:
         name = name.decode("latin-1")
     return any(
         w in _SECRET_WORDS or w.endswith(_SECRET_ENDINGS)
-        for w in (word.lower() for word in _WORD.findall(name)))
+        for w in (word.lower() for word in _WORD.findall(name) + _CAPS_WORD.findall(name)))
 
 
 def _random_token(text: str) -> bool:
-    """Whether *text* looks like a generated token: a UUID, or a long run that
-    mixes letters and digits."""
-    def mixed(run: str) -> bool:
-        return any(c.isdigit() for c in run) and any(c.isalpha() for c in run)
-
-    return bool(_UUID.search(text)
-                or any(len(run) >= 16 and mixed(run) for run in re.split(r"[^A-Za-z0-9]+", text))
-                or (len(text) >= 24 and mixed(text)
-                    and any(c.isupper() for c in text) and any(c.islower() for c in text)))
+    """Whether *text* looks like a generated token. The guess is narrow, so that
+    titles, slugs, file names and hashes are not taken for one: 24 or more
+    letters and digits with no separator, with small and capital letters and
+    digits, and not only hex."""
+    return bool(_TOKEN.fullmatch(text) and not _HEX.fullmatch(text)
+                and re.search("[a-z]", text) and re.search("[A-Z]", text)
+                and re.search("[0-9]", text))
 
 
 # parameters that name a position in a listing, not a credential

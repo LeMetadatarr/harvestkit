@@ -60,9 +60,11 @@ SECRET_NAMES = [
     "consumer_key", "token", "access_token", "access_token[]", "data[api.key]", "secret",
     "client_secret", "password", "passwd", "pwd", "auth", "oauth", "credential",
     "credentials", "jwt", "sig", "signature", "X-Amz-Signature", "session", "sid",
-    "session_id", "sessionid", "jsessionid", "X-Api-Key",
+    "session_id", "sessionid", "jsessionid", "X-Api-Key", "pass", "passphrase",
+    "bearer", "APIkey", "XAPIkey", "user_pass",
 ]
-PLAIN_NAMES = ["page", "monkey", "keyboard", "donkey_id", "author", "design", "q", "offset"]
+PLAIN_NAMES = ["page", "monkey", "keyboard", "donkey_id", "author", "design", "q", "offset",
+               "passenger", "compass", "bypass"]
 
 
 @pytest.mark.parametrize("name", SECRET_NAMES)
@@ -79,9 +81,9 @@ def test_a_plain_name_stays(name):
 
 
 @pytest.mark.parametrize("path, token", [
-    ("/v1/9f8b7c6d5e4f3a2b1c0d9e8f/feed", "9f8b7c6d5e4f3a2b1c0d9e8f"),
-    ("/123e4567-e89b-12d3-a456-426614174000", "426614174000"),
-    ("/bot123456789:AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/getMe", "AAHdqTcvCH1vG"),
+    ("/v1/9f8B7c6D5e4F3a2B1c0D9e8Fq/feed", "9f8B7c6D5e4F3a2B1c0D9e8Fq"),
+    ("/u/AAHdqTcvCH1vGWJxfSeofSAs0K5PALDsaw/getMe", "AAHdqTcvCH1vG"),
+    ("/s/Zm9vYmFyYmF6cXV4MTIzNDU2Nzg5MA==", "Zm9vYmFyYmF6"),
 ])
 def test_a_token_in_the_path_is_masked(path, token):
     assert token not in redact("GET https://api.example.org" + path + " failed")
@@ -145,3 +147,14 @@ def test_an_old_checkpoint_with_a_key_resumes_and_is_cleaned(tmp_path, caplog):
         source.run(tmp_path, limit=1)
     assert source.asked == [old]
     assert KEY not in path.read_text() + caplog.text
+
+
+@pytest.mark.parametrize("url", [
+    "https://en.wikipedia.org/wiki/The_Two_Towers_(2002_film)",
+    "https://www.discogs.com/release/249504-Rick-Astley-Never-Gonna-Give-You-Up",
+    "https://github.com/LeMetadatarr/harvestkit/commit/3b23365b1f683b4287b9a99491cd81477f84a675",
+    "https://musicbrainz.org/artist/f27ec8db-af05-4f36-916e-3d57f91ecf5e",
+    "https://image.tmdb.org/t/p/w500/8UlWHLMpgZm9bx6QYh0NFoq67TZ.jpg",
+])
+def test_a_public_url_stays(url):
+    assert redact(url) == url
