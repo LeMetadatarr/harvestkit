@@ -4,10 +4,16 @@ Reads {output_dir}/{name}.jsonl, converts to a datasets.Dataset,
 and pushes to {org}/{collection}-{name} (or --repo override).
 
 Usage:
-    python -m harvestkit.publish --name tvmaze_shows [options]
+    python -m harvestkit.publish --name tvmaze_shows --license cc-by-sa-4.0 [options]
 
 Options:
     --name NAME          Scraper name (matches JSONL filename stem)
+    --license ID         Hugging Face licence id of the data; a push needs it, there is no default
+    --license-name NAME  Name of the licence, required with "--license other"
+    --license-link URL   Link to the licence text, required with "--license other"
+    --source-name NAME   Name of the upstream catalogue, for the card
+    --source-url URL     Address of the upstream catalogue, for the card
+    --attribution TEXT   Attribution that the source asks for, for the card
     --output DIR         Directory containing the JSONL (default: ~/.cache/metadatarr/scrapers)
     --collection NAME    Known collection key (default: media-metadata); see COLLECTIONS
     --org ORG            HuggingFace org/namespace (default: LeData)
@@ -45,6 +51,55 @@ COLLECTIONS: Dict[str, str] = {
     "media-metadata": "media-metadata",
     "drugs-and-substances": "drugs-and-substances",
 }
+
+_HF_LICENSES_URL = "https://huggingface.co/docs/hub/repositories-licenses"
+
+#: Licence ids that Hugging Face accepts in a card, from ``_HF_LICENSES_URL``.
+HF_LICENSES = frozenset("""
+    apache-2.0 mit openrail bigscience-openrail-m creativeml-openrail-m
+    bigscience-bloom-rail-1.0 bigcode-openrail-m afl-3.0 artistic-2.0 bsl-1.0
+    bsd bsd-2-clause bsd-3-clause bsd-3-clause-clear c-uda cc cc0-1.0
+    cc-by-2.0 cc-by-2.5 cc-by-3.0 cc-by-4.0 cc-by-sa-3.0 cc-by-sa-4.0
+    cc-by-nc-2.0 cc-by-nc-3.0 cc-by-nc-4.0 cc-by-nd-4.0 cc-by-nc-nd-3.0
+    cc-by-nc-nd-4.0 cc-by-nc-sa-2.0 cc-by-nc-sa-3.0 cc-by-nc-sa-4.0
+    cdla-sharing-1.0 cdla-permissive-1.0 cdla-permissive-2.0 wtfpl ecl-2.0
+    epl-1.0 epl-2.0 etalab-2.0 eupl-1.1 eupl-1.2 agpl-3.0 gfdl gpl gpl-2.0
+    gpl-3.0 lgpl lgpl-2.1 lgpl-3.0 isc h-research intel-research lppl-1.3c
+    ms-pl apple-ascl apple-amlr mpl-2.0 odc-by odbl openmdw-1.0 openmdw-1.1
+    openrail++ osl-3.0 postgresql ofl-1.1 ncsa unlicense zlib pddl lgpl-lr
+    deepfloyd-if-license fair-noncommercial-research-license llama2 llama3
+    llama3.1 llama3.2 llama3.3 llama4 grok2-community gemma unknown other
+""".split())
+
+
+def _check_license(license: Optional[str], license_name: Optional[str],
+                   license_link: Optional[str]) -> None:
+    """Raise ValueError unless the caller chose a licence the card can state."""
+    if not license:
+        raise ValueError(
+            "no licence given for the dataset. The licence depends on the terms of "
+            "the source, so harvestkit does not choose one.\n"
+            "Pass license=\"<id>\" (command line: --license <id>) with an id from "
+            f"{_HF_LICENSES_URL}\n"
+            "For any other licence, pass license=\"other\" with license_name and "
+            "license_link (--license other --license-name NAME --license-link URL)."
+        )
+    if license not in HF_LICENSES:
+        raise ValueError(
+            f"{license!r} is not a Hugging Face licence id. Use an id from "
+            f"{_HF_LICENSES_URL}, or \"other\" with license_name and license_link."
+        )
+    if license == "other":
+        if not (license_name and license_link):
+            raise ValueError(
+                "licence 'other' needs license_name and license_link "
+                "(--license-name NAME --license-link URL)."
+            )
+    elif license_name or license_link:
+        raise ValueError(
+            "license_name and license_link are only for licence 'other', "
+            f"not for {license!r}."
+        )
 
 
 def _import_deps() -> None:
@@ -116,11 +171,33 @@ def resolve_repo_id(name: str, *, collection: str = "media-metadata",
 
 
 def _make_dataset_card(name: str, repo_id: str, collection: str, n_rows: int,
-                        sample: Dict[str, Any]) -> str:
+                       sample: Dict[str, Any], *, license: str,
+                       license_name: Optional[str] = None,
+                       license_link: Optional[str] = None,
+                       source_name: Optional[str] = None,
+                       source_url: Optional[str] = None,
+                       attribution: Optional[str] = None) -> str:
     fields = "\n".join(f"- `{k}`" for k in sample.keys())
     collection_url = f"https://huggingface.co/collections/LeData/{collection}"
+
+    # A JSON string is a valid YAML scalar, so free text cannot break the header.
+    license_yaml = f"license: {license}"
+    if license == "other":
+        license_yaml += (
+            f"\nlicense_name: {json.dumps(license_name, ensure_ascii=False)}"
+            f"\nlicense_link: {json.dumps(license_link, ensure_ascii=False)}"
+        )
+
+    source = ""
+    if source_name and source_url:
+        source = f"Data from [{source_name}]({source_url}).\n\n"
+    elif source_name or source_url:
+        source = f"Data from {source_name or source_url}.\n\n"
+    if attribution:
+        source += f"{attribution}\n\n"
+
     return f"""---
-license: cc0-1.0
+{license_yaml}
 tags:
   - {collection}
   - entity-dataset
@@ -141,7 +218,7 @@ Part of the [{collection}]({collection_url}) collection.
 
 ## Source
 
-Generated by a harvestkit `Source` named `{name}`. See the harvestkit repo for
+{source}Generated by a harvestkit `Source` named `{name}`. See the harvestkit repo for
 the full pipeline and engine source code.
 """
 
@@ -149,6 +226,12 @@ the full pipeline and engine source code.
 def publish(
     name: str,
     *,
+    license: Optional[str] = None,
+    license_name: Optional[str] = None,
+    license_link: Optional[str] = None,
+    source_name: Optional[str] = None,
+    source_url: Optional[str] = None,
+    attribution: Optional[str] = None,
     collection: str = "media-metadata",
     org: str = "LeData",
     output_dir: Optional[Path] = None,
@@ -161,7 +244,15 @@ def publish(
 
     ``repo_id``, if given, overrides the ``collection``/``org`` derived one.
     Returns the resolved repo_id.
+
+    ``license`` is a Hugging Face licence id, or ``"other"`` together with
+    ``license_name`` and ``license_link``. It has no default: without it a push
+    raises ``ValueError`` before any upload. A dry run needs no licence.
+    ``source_name``, ``source_url`` and ``attribution`` go on the dataset card.
     """
+    if license or not dry_run:
+        _check_license(license, license_name, license_link)
+
     output_dir = output_dir or default_output_dir()
     resolved_repo_id = repo_id or resolve_repo_id(name, collection=collection, org=org)
 
@@ -306,7 +397,11 @@ def publish(
         print("--dry-run: skipping push.", flush=True)
         return resolved_repo_id
 
-    card_content = _make_dataset_card(name, resolved_repo_id, collection, n_rows, sample[0])
+    card_content = _make_dataset_card(
+        name, resolved_repo_id, collection, n_rows, sample[0],
+        license=license, license_name=license_name, license_link=license_link,
+        source_name=source_name, source_url=source_url, attribution=attribution,
+    )
 
     print(f"Pushing to {resolved_repo_id} (private={private}) …", flush=True)
     dataset.push_to_hub(
@@ -333,6 +428,16 @@ def publish(
 def main() -> None:
     ap = argparse.ArgumentParser(description="Push scraped JSONL to HuggingFace Datasets")
     ap.add_argument("--name", required=True, help="Scraper name (JSONL stem)")
+    ap.add_argument("--license", default=None,
+                    help=f"licence id of the data, required to push; ids: {_HF_LICENSES_URL}")
+    ap.add_argument("--license-name", default=None,
+                    help="licence name, required with --license other")
+    ap.add_argument("--license-link", default=None,
+                    help="link to the licence text, required with --license other")
+    ap.add_argument("--source-name", default=None, help="name of the upstream catalogue")
+    ap.add_argument("--source-url", default=None, help="address of the upstream catalogue")
+    ap.add_argument("--attribution", default=None,
+                    help="attribution text that the source asks for")
     ap.add_argument("--output", default=str(default_output_dir()))
     ap.add_argument("--collection", default="media-metadata",
                     help=f"known collection key (default: media-metadata); one of {sorted(COLLECTIONS)}")
@@ -346,6 +451,12 @@ def main() -> None:
 
     publish(
         name=args.name,
+        license=args.license,
+        license_name=args.license_name,
+        license_link=args.license_link,
+        source_name=args.source_name,
+        source_url=args.source_url,
+        attribution=args.attribution,
         collection=args.collection,
         org=args.org,
         output_dir=Path(args.output),
