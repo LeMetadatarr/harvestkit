@@ -30,6 +30,7 @@ from __future__ import annotations
 
 import argparse
 import logging
+import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -47,6 +48,45 @@ from harvestkit.checkpoint import (
 )
 
 LOG = logging.getLogger("metadatarr.scrapers")
+
+_SECRET_PARAM = re.compile(
+    r"([?&](?:[\w.-]*(?:api[_-]?key|token|secret|passw(?:or)?d|passkey)"
+    r"|key|pwd|sig|signature|auth|authorization)=)[^&#\s'\"]+", re.IGNORECASE)
+_USERINFO = re.compile(r"(://)[^/?#\s'\"]+@")
+_SECRET_HEADER = re.compile(r"auth|cookie|key|token|secret|passw", re.IGNORECASE)
+
+
+def redact(text: str) -> str:
+    """*text* with credential query parameters and URL userinfo masked."""
+    return _USERINFO.sub(r"\1***@", _SECRET_PARAM.sub(r"\1***", text))
+
+
+def _redact_exception(exc: Exception) -> None:
+    """Remove credentials from *exc* itself, so that its text, its traceback and
+    its ``request`` and ``response`` are safe to log."""
+    exc.args = (redact(str(exc)),)
+    # the chained transport errors quote the URL too
+    exc.__cause__ = exc.__context__ = None
+    response = getattr(exc, "response", None)
+    requests_sent = [getattr(exc, "request", None), getattr(response, "request", None)]
+    for resp in [response, *getattr(response, "history", [])]:
+        if resp is None:
+            continue
+        resp.url = redact(resp.url or "")
+        for name in list(resp.headers):
+            if name.lower() == "location":
+                resp.headers[name] = redact(resp.headers[name])
+            elif _SECRET_HEADER.search(name):
+                resp.headers[name] = "***"
+        requests_sent.append(resp.request)
+    for req in requests_sent:
+        if req is None:
+            continue
+        req.url = redact(req.url or "")
+        for name in list(req.headers):
+            if _SECRET_HEADER.search(name):
+                req.headers[name] = "***"
+        req._cookies = None
 
 # A cursor is any JSON-serialisable position marker. None signals "done".
 Cursor = Any
@@ -232,6 +272,7 @@ class _HttpMixin:
                 r.raise_for_status()
                 return r
             except Exception as exc:  # network/HTTP error — retry with backoff
+                _redact_exception(exc)
                 last_exc = exc
                 if attempt < self.max_retries:
                     wait = self.backoff_base * attempt

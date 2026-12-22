@@ -14,6 +14,7 @@ from harvestkit.engine import (
     all_sources,
     deep_get,
     get_source,
+    redact,
     register,
     run_cli,
 )
@@ -30,6 +31,7 @@ __all__ = [
     "all_sources",
     "run_cli",
     "deep_get",
+    "redact",
     "Throttle",
     "publish",
     "__version__",
