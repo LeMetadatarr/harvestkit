@@ -27,8 +27,9 @@ from __future__ import annotations
 import argparse
 import json
 import os
+from itertools import islice
 from pathlib import Path
-from typing import Any, Dict, List, Optional
+from typing import Any, Dict, Iterable, Iterator, Optional
 
 from harvestkit.checkpoint import count_rows, default_output_dir
 
@@ -87,17 +88,55 @@ def _coerce_row(row: Dict[str, Any]) -> Dict[str, Any]:
     return row
 
 
-def _read_jsonl(path: Path) -> List[Dict[str, Any]]:
-    rows = []
+def _iter_jsonl(path: Path) -> Iterator[Dict[str, Any]]:
+    """Yield the coerced rows, without the lines that do not parse to one."""
     with open(path, encoding="utf-8") as fh:
         for line in fh:
-            line = line.strip()
-            if line:
-                try:
-                    rows.append(_coerce_row(json.loads(line)))
-                except json.JSONDecodeError:
-                    continue
-    return rows
+            if not line.strip():
+                continue
+            try:
+                yield _coerce_row(json.loads(line))
+            except (ValueError, AttributeError, OverflowError):
+                continue
+
+
+def _column_types(rows: Iterable[Dict[str, Any]]) -> Dict[str, str]:
+    """Map each column to ``list`` or to the Arrow type that holds all its values.
+
+    A float anywhere in the column makes it ``float64``. A column that mixes
+    text with anything else, or that has no value, is ``string``.
+    """
+    seen: Dict[str, set] = {}
+    for row in rows:
+        for k, v in row.items():
+            kinds = seen.setdefault(k, set())
+            if v is not None:
+                kinds.add(type(v))
+
+    types = {}
+    for k, kinds in seen.items():
+        if list in kinds:
+            types[k] = "list"
+        elif kinds == {bool}:
+            types[k] = "bool"
+        elif kinds and kinds <= {bool, int}:
+            types[k] = "int64"
+        elif kinds and kinds <= {bool, int, float}:
+            types[k] = "float64"
+        else:
+            types[k] = "string"
+    return types
+
+
+_CASTS = {"bool": bool, "int64": int, "float64": float, "string": str}
+
+
+def _cast(value: Any, column_type: str) -> Any:
+    if column_type == "list":
+        if value is None:
+            return []
+        return value if isinstance(value, list) else [value]
+    return None if value is None else _CASTS[column_type](value)
 
 
 def resolve_repo_id(name: str, *, collection: str = "media-metadata",
@@ -174,132 +213,28 @@ def publish(
     n_rows = count_rows(name, output_dir)
     print(f"Loading {n_rows:,} rows from {jsonl_path} …", flush=True)
 
-    # Stream via generator — avoids loading all rows into RAM and lets us
-    # infer schema from a representative sample before committing to arrow types.
-    def _gen():
-        with open(jsonl_path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    try:
-                        yield _coerce_row(json.loads(line))
-                    except Exception:
-                        continue
-
-    # Sample first 2000 rows to detect mixed-type columns, then cast all such
-    # columns to string so PyArrow doesn't infer int64 then choke on str later.
-    sample = []
-    col_has_str: set = set()
-    col_has_int: set = set()
-    col_has_list: set = set()
-    col_has_scalar: set = set()
-
-    def _scan_row(r: dict) -> None:
-        for k, v in r.items():
-            if isinstance(v, list):
-                col_has_list.add(k)
-            else:
-                if isinstance(v, int):
-                    col_has_int.add(k)
-                if isinstance(v, str):
-                    col_has_str.add(k)
-                if v is not None:
-                    col_has_scalar.add(k)
-
-    with open(jsonl_path, encoding="utf-8") as fh:
-        for i, line in enumerate(fh):
-            if i >= 2000:
-                break
-            if not line.strip():
-                continue
-            try:
-                r = _coerce_row(json.loads(line))
-            except Exception:
-                continue
-            sample.append(r)
-            _scan_row(r)
-
+    sample = list(islice(_iter_jsonl(jsonl_path), 1))
     if not sample:
         raise ValueError("JSONL is empty, nothing to push.")
 
-    mixed_cols = col_has_str & col_has_int
-    # Columns that are lists in some rows but scalars in others: wrap scalars in []
-    list_or_scalar_cols = col_has_list & col_has_scalar
+    # Read every row for the types: a float in a row that a sample misses would
+    # lose its decimals in an integer column.
+    column_types = _column_types(_iter_jsonl(jsonl_path))
 
-    # Collect full key universe from sample so every yielded row has the same keys.
-    all_keys: set = set()
-    for r in sample:
-        all_keys.update(r.keys())
-    # Scan tail + middle windows to catch sparse/late columns and type mismatches.
-    with open(jsonl_path, encoding="utf-8") as fh:
-        lines = fh.readlines()
-    total_lines = len(lines)
-    mid_start = max(2000, total_lines // 2 - 1000)
-    for line in lines[-2000:] + lines[mid_start:mid_start + 2000]:
-        line = line.strip()
-        if not line:
-            continue
-        try:
-            r2 = json.loads(line)
-            all_keys.update(r2.keys())
-            _scan_row(r2)
-        except Exception:
-            continue
-    del lines
+    def _gen():
+        for row in _iter_jsonl(jsonl_path):
+            # Each row has every column, so that all rows share one schema.
+            yield {k: _cast(row[k], t) if k in row else None
+                   for k, t in column_types.items()}
 
-    # Re-evaluate after all scans
-    mixed_cols = col_has_str & col_has_int
-    # Any column ever seen as a list must always emit a list.
-    always_list_cols = col_has_list
-    # Columns that were always None in every sample window: Arrow infers them as
-    # null type; any actual value later breaks the cast.  Force to str.
-    col_with_data = col_has_str | col_has_int | col_has_list
-    null_cols = all_keys - col_with_data
+    # Explicit features: Arrow infers a null type for a sparse column.
+    features = _datasets.Features({
+        k: _datasets.Sequence(_datasets.Value("string")) if t == "list"
+        else _datasets.Value(t)
+        for k, t in column_types.items()
+    })
 
-    def _gen_safe():
-        with open(jsonl_path, encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if not line:
-                    continue
-                try:
-                    r = _coerce_row(json.loads(line))
-                except Exception:
-                    continue
-                for col in mixed_cols:
-                    if col in r and r[col] is not None:
-                        r[col] = str(r[col])
-                for col in always_list_cols:
-                    if col in r and not isinstance(r[col], list):
-                        r[col] = [r[col]] if r[col] is not None else []
-                # Columns that were all-None in sample windows: force to str to
-                # prevent Arrow inferring null type and then failing on real values.
-                for col in null_cols:
-                    if col in r and r[col] is not None:
-                        r[col] = str(r[col])
-                # Fill missing keys with None so every row has identical schema
-                for k in all_keys:
-                    if k not in r:
-                        r[k] = None
-                yield r
-
-    print(f"  Streaming rows (mixed-type cols: str/int={sorted(mixed_cols)}, always-list={sorted(always_list_cols)}) …", flush=True)
-
-    # Build explicit features to avoid Arrow inferring null type for sparse columns.
-    import pyarrow as _pa
-    _feat_map = {}
-    for k in all_keys:
-        if k in always_list_cols:
-            _feat_map[k] = _datasets.Sequence(_datasets.Value("string"))
-        elif k in (col_has_str | null_cols):
-            _feat_map[k] = _datasets.Value("string")
-        elif k in col_has_int and k not in mixed_cols:
-            _feat_map[k] = _datasets.Value("int64")
-        else:
-            _feat_map[k] = _datasets.Value("string")
-    features = _datasets.Features(_feat_map)
-
-    dataset = _datasets.Dataset.from_generator(_gen_safe, features=features)
+    dataset = _datasets.Dataset.from_generator(_gen, features=features)
     print(f"  Dataset schema: {dataset.features}", flush=True)
 
     if dry_run:

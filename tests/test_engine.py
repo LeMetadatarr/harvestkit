@@ -84,6 +84,26 @@ def test_resume_skips_already_written_rows(tmp_path):
     assert len(ids) == len(set(ids))
 
 
+@pytest.mark.parametrize("id_field", ["id", ""])
+def test_second_run_of_a_complete_harvest_returns_at_once(tmp_path, id_field):
+    class _DictCursor(Source):
+        name = "dict_cursor"
+        default_delay = 0.0
+
+        def initial_cursor(self):
+            return {"page": 1}
+
+        def fetch(self, cursor):
+            return [{"id": str(cursor.get("page"))}], None
+
+    _DictCursor.id_field = id_field
+    assert _DictCursor().run(tmp_path) == 1
+    assert load_checkpoint("dict_cursor", tmp_path)["cursor"] is None
+
+    assert _DictCursor().run(tmp_path) == 1
+    assert _read_rows(tmp_path, "dict_cursor") == [{"id": "1"}]
+
+
 def test_dedup_drops_repeat_ids_within_a_run(tmp_path):
     class _Dupes(Source):
         name = "dupes"

@@ -15,6 +15,10 @@ cursor and total row count so the run can resume after interruption. The repo
 also includes `harvestkit.publish`, which pushes the JSONL file to Hugging Face
 Datasets.
 
+A run of a complete harvest returns at once and fetches nothing. To harvest
+again, delete `{name}_checkpoint.json`. A source without an `id_field` has no
+deduplication, so delete its `{name}.jsonl` too.
+
 ## Dataset format
 
 Files are line-delimited JSON (JSONL). UTF-8 encoding. One row per upstream
@@ -39,7 +43,9 @@ When `harvestkit.publish` reads a JSONL file, it coerces types for consistency:
 - Fields ending in `_year` are cast to integer when possible.
 - Fields ending in `_id` (plus a fixed set such as `soundcloud_id`,
   `bandcamp_id`, `mb_id`, `wikidata_id`) are cast to string.
-- Mixed string/integer columns become strings.
+- A column of booleans is `bool`, a column of integers is `int64`, and a column
+  with at least one float is `float64`.
+- Columns that mix strings with numbers or booleans become strings.
 - Columns that are lists in some rows and scalars in others become lists of
   strings.
 

@@ -114,7 +114,8 @@ class Source(ABC):
 
         Returns the total row count in the dataset afterwards. Safe to
         interrupt and re-run: it resumes from the last checkpoint and skips
-        rows whose :attr:`id_field` was already written.
+        rows whose :attr:`id_field` was already written. A complete harvest
+        returns at once; delete its checkpoint file to harvest again.
         """
         output_dir = output_dir or default_output_dir()
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -133,6 +134,12 @@ class Source(ABC):
         # just what this process has produced. Updated in place as rows land.
         self._seen = seen
         total = count_rows(dataset, output_dir)
+        # A saved null cursor marks a complete harvest. A restart would append
+        # every row again for a source with no id_field.
+        if cursor is None and "cursor" in ckpt:
+            LOG.info("[%s] already complete, %d rows; delete %s_checkpoint.json "
+                     "to harvest again", self.name, total, self.name)
+            return total
         LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
                  self.name, cursor, total)
 
