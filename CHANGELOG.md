@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.2a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.2a1) (2026-12-22)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.1a2...0.1.2a1)
+
+**Merged pull requests:**
+
+- fix: require an explicit licence to publish a dataset [\#6](https://github.com/LeMetadatarr/harvestkit/pull/6) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.1a2](https://github.com/LeMetadatarr/harvestkit/tree/0.1.1a2) (2026-12-22)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.1a1...0.1.1a2)
