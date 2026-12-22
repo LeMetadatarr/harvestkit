@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.1a2](https://github.com/LeMetadatarr/harvestkit/tree/0.1.1a2) (2026-12-22)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.1a1...0.1.1a2)
+
+**Merged pull requests:**
+
+- ci: run the release-label workflow on pull\_request [\#8](https://github.com/LeMetadatarr/harvestkit/pull/8) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.1a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.1a1) (2026-12-20)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.0a2...0.1.1a1)
