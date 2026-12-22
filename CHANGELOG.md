@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.1.3a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.3a1) (2026-12-22)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.2a1...0.1.3a1)
+
+**Merged pull requests:**
+
+- fix: keep complete harvests complete and publish exact column types [\#7](https://github.com/LeMetadatarr/harvestkit/pull/7) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.2a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.2a1) (2026-12-22)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.1a2...0.1.2a1)
