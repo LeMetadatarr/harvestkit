@@ -36,6 +36,8 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from harvestkit.checkpoint import (
     Throttle,
+    _ckpt_path,
+    _jsonl_path,
     append_rows,
     count_rows,
     default_output_dir,
@@ -114,7 +116,9 @@ class Source(ABC):
 
         Returns the total row count in the dataset afterwards. Safe to
         interrupt and re-run: it resumes from the last checkpoint and skips
-        rows whose :attr:`id_field` was already written.
+        rows whose :attr:`id_field` was already written. A complete harvest
+        returns at once, with a warning that names the files to delete to
+        harvest again.
         """
         output_dir = output_dir or default_output_dir()
         output_dir.mkdir(parents=True, exist_ok=True)
@@ -133,6 +137,16 @@ class Source(ABC):
         # just what this process has produced. Updated in place as rows land.
         self._seen = seen
         total = count_rows(dataset, output_dir)
+        # A saved null cursor marks a complete harvest. A restart would append
+        # every row again for a source with no id_field.
+        if cursor is None and "cursor" in ckpt:
+            stale = [_ckpt_path(self.name, output_dir)]
+            if not self.id_field:
+                stale.append(_jsonl_path(dataset, output_dir))
+            LOG.warning("[%s] already complete, %d rows, nothing fetched. To harvest "
+                        "again, delete %s", self.name, total,
+                        " and ".join(str(f.resolve()) for f in stale))
+            return total
         LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
                  self.name, cursor, total)
 
