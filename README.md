@@ -71,7 +71,27 @@ nothing until a client has imported its scrapers into the process.
 ```python
 from harvestkit import publish
 
-publish("tvmaze_shows", collection="media-metadata", org="LeData")
+publish(
+    "tvmaze_shows",
+    license="cc-by-sa-4.0",
+    source_name="TVmaze",
+    source_url="https://www.tvmaze.com",
+    attribution="Data provided by TVmaze.com, licensed under CC BY-SA 4.0.",
+    collection="media-metadata",
+    org="LeData",
+)
+```
+
+`license` is required to push, and harvestkit never chooses one: read the terms
+of the source first. Use a
+[Hugging Face licence id](https://huggingface.co/docs/hub/repositories-licenses).
+For any other licence, pass `license="other"` with `license_name` and
+`license_link`. The source and attribution arguments are optional, and they go
+on the dataset card. The command takes the same values:
+
+```bash
+python -m harvestkit.publish --name tvmaze_shows --license cc-by-sa-4.0 \
+    --source-name TVmaze --source-url https://www.tvmaze.com
 ```
 
 `collection` is looked up in `harvestkit.publish.COLLECTIONS` (a plain dict
