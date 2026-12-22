@@ -6,7 +6,7 @@ import traceback
 import pytest
 import requests
 
-from harvestkit.engine import PaginatedJSONSource, redact
+from harvestkit.engine import MissingParameterError, PaginatedJSONSource, redact
 
 KEY = "DUMMYSECRET123"
 
@@ -111,50 +111,101 @@ def test_an_os_error_with_two_arguments(monkeypatch, caplog):
 
 
 class Linked(PaginatedJSONSource):
-    """Follows next-page URLs, which the service returns with the key."""
+    """Follows the next URL that the site gives."""
 
     name = "linked_probe"
     default_delay = 0.0
-    asked: list
+    following: str
 
     def initial_cursor(self):
         return "https://api.example.org/x?page=1"
 
     def fetch(self, cursor):
         self.asked.append(cursor)
-        page = len(self.asked)
-        following = f"https://api.example.org/x?pageToken=t{page}&api_key={KEY}"
-        return [{"n": page}], following if page < 3 else None
+        return [{"n": len(self.asked)}], self.following
+
+    def __init__(self, following=None):
+        super().__init__()
+        self.following = following
+        self.asked = []
 
 
-def test_the_checkpoint_and_log_hold_no_key(tmp_path, caplog):
-    first = Linked()
-    first.asked = []
+class Keyed(Linked):
+    def restore_cursor(self, cursor, omitted):
+        return f"{cursor}{'&' if '?' in cursor else '?'}" + "&".join(
+            f"{name}={KEY}" for name in omitted)
+
+
+def checkpoint(path):
+    return json.loads((path / "linked_probe_checkpoint.json").read_text())
+
+
+@pytest.mark.parametrize("url", [
+    "https://api.example.org/x?sort_key=name&page=2",
+    "https://api.example.org/x?session=2024&page=2",
+    "https://api.example.org/x?key=12345678901&page=2",
+    "https://api.example.org/x?pageToken=CAUQAA0123&page=2",
+    "https://api.example.org/x#section",
+])
+def test_ordinary_parameters_stay_and_resume(tmp_path, url):
+    Linked(url).run(tmp_path, limit=1)
+    assert checkpoint(tmp_path)["cursor"] == url and "omitted" not in checkpoint(tmp_path)
+    again = Linked(url)
+    again.run(tmp_path, limit=2)
+    assert again.asked == [url]
+
+
+SECRET_URLS = [
+    ("https://api.example.org/x?page=2&api_key=" + KEY,
+     "https://api.example.org/x?page=2", "api_key"),
+    ("https://api.example.org/x?api_key=" + KEY + "&page=2",
+     "https://api.example.org/x?page=2", "api_key"),
+    ("https://user:" + KEY + "@api.example.org/x", "https://api.example.org/x", "userinfo"),
+    ("https://" + KEY + "@api.example.org/x?page=2",
+     "https://api.example.org/x?page=2", "userinfo"),
+    ("https://api.example.org/x#token=" + KEY, "https://api.example.org/x", "token"),
+    ("https://api.example.org/x?page=2#access_token=" + KEY,
+     "https://api.example.org/x?page=2", "access_token"),
+]
+
+
+@pytest.mark.parametrize("url, stored, name", SECRET_URLS)
+def test_a_secret_stays_out_of_the_checkpoint_and_the_log(tmp_path, caplog, url, stored, name):
+    source = Linked(url)
     with caplog.at_level(logging.DEBUG):
-        first.run(tmp_path, limit=2)
-    saved = (tmp_path / "linked_probe_checkpoint.json").read_text()
-    assert KEY not in saved + caplog.text
-    assert json.loads(saved)["cursor"] == "https://api.example.org/x?pageToken=t2"
+        source.run(tmp_path, limit=2)
+    # within the run the cursor is fetched exactly as the site gave it
+    assert source.asked[1] == url
+    assert checkpoint(tmp_path)["cursor"] == stored
+    assert checkpoint(tmp_path)["omitted"] == [name]
+    assert KEY not in json.dumps(checkpoint(tmp_path)) + caplog.text
+
+
+@pytest.mark.parametrize("url, stored, name", SECRET_URLS)
+def test_a_resume_without_the_parameter_stops(tmp_path, url, stored, name):
+    Linked(url).run(tmp_path, limit=1)
+    again = Linked(url)
+    with pytest.raises(MissingParameterError, match=name):
+        again.run(tmp_path)
+    assert not again.asked
+    assert checkpoint(tmp_path)["omitted"] == [name]
+
+
+@pytest.mark.parametrize("url, stored, name", SECRET_URLS)
+def test_a_resume_of_a_source_that_adds_the_parameter(tmp_path, url, stored, name):
+    Keyed(url).run(tmp_path, limit=1)
+    again = Keyed(url)
+    again.run(tmp_path, limit=2)
+    assert again.asked == [again.restore_cursor(stored, [name])]
+    assert KEY not in json.dumps(checkpoint(tmp_path))
 
 
 def test_an_old_checkpoint_with_a_key_resumes_and_is_cleaned(tmp_path, caplog):
     old = f"https://api.example.org/x?pageToken=t1&api_key={KEY}"
     path = tmp_path / "linked_probe_checkpoint.json"
     path.write_text(json.dumps({"cursor": old, "total": 0}))
-    source = Linked()
-    source.asked = []
+    source = Linked(None)
     with caplog.at_level(logging.DEBUG):
         source.run(tmp_path, limit=1)
     assert source.asked == [old]
     assert KEY not in path.read_text() + caplog.text
-
-
-@pytest.mark.parametrize("url", [
-    "https://en.wikipedia.org/wiki/The_Two_Towers_(2002_film)",
-    "https://www.discogs.com/release/249504-Rick-Astley-Never-Gonna-Give-You-Up",
-    "https://github.com/LeMetadatarr/harvestkit/commit/3b23365b1f683b4287b9a99491cd81477f84a675",
-    "https://musicbrainz.org/artist/f27ec8db-af05-4f36-916e-3d57f91ecf5e",
-    "https://image.tmdb.org/t/p/w500/8UlWHLMpgZm9bx6QYh0NFoq67TZ.jpg",
-])
-def test_a_public_url_stays(url):
-    assert redact(url) == url

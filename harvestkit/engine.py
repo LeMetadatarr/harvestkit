@@ -108,24 +108,55 @@ def redact(text: str, private: bool = False) -> str:
                   lambda m: "***" if _random_token(unquote(m[0])) else m[0], text)
 
 
-def _storable(cursor: Any) -> Any:
-    """*cursor* without the credentials of the URLs in it, for the checkpoint.
-    Paging parameters such as ``pageToken`` stay."""
+def _may_be_secret(value: str) -> bool:
+    """Whether *value* can be a secret: not short, not a number, and not one
+    plain word such as ``name``."""
+    return len(value) >= 8 and not value.isdigit() and not re.fullmatch("[a-z]+", value)
+
+
+def _storable(cursor: Any, omitted: set) -> Any:
+    """A copy of *cursor* for the checkpoint and the log, without the
+    credentials of its URLs. The names of what is left out go into *omitted*."""
     if isinstance(cursor, dict):
-        return {k: _storable(v) for k, v in cursor.items()}
+        return {k: _storable(v, omitted) for k, v in cursor.items()}
     if isinstance(cursor, list):
-        return [_storable(v) for v in cursor]
-    if not isinstance(cursor, str) or "?" not in cursor:
+        return [_storable(v, omitted) for v in cursor]
+    if not isinstance(cursor, str):
         return cursor
-    base, _, query = cursor.partition("?")
-    kept = []
-    for piece in re.split("[&;]", query):
-        name = unquote_plus(piece.partition("=")[0])
+    url, userinfo = re.subn(r"(://)[^/?#]+@", r"\1", cursor)
+    if userinfo:
+        omitted.add("userinfo")
+    # query and fragment pieces, each after its separator
+    head, *pieces = re.split("([?#&;])", url)
+    for separator, piece in zip(pieces[::2], pieces[1::2]):
+        name, _, value = piece.partition("=")
+        name = unquote_plus(name)
         paging = _PAGING.intersection(w.lower() for w in _WORD.findall(name))
-        if paging or not _secret_name(name):
-            kept.append(piece)
-    base = re.sub(r"(://)[^/?#]+@", r"\1", base)
-    return f"{base}?{'&'.join(kept)}" if kept else base
+        if not paging and _secret_name(name) and _may_be_secret(unquote_plus(value)):
+            omitted.add(name)
+            continue
+        # the first parameter kept after "?" takes its place
+        if separator in "&;" and not re.search("[?#]", head):
+            separator = "?"
+        head += separator + piece
+    return head
+
+
+class MissingParameterError(RuntimeError):
+    """The checkpoint left a credential out of the cursor and the source does
+    not add it again."""
+
+
+def _for_checkpoint(state: Dict[str, Any]) -> Dict[str, Any]:
+    """*state* with no credential in its cursor, and with the names of the
+    parameters that are left out."""
+    if "cursor" not in state:
+        return state
+    omitted = set(state.get("omitted", ()))
+    state = {**state, "cursor": _storable(state["cursor"], omitted)}
+    if omitted:
+        state["omitted"] = sorted(omitted)
+    return state
 
 
 def _redact_exception(exc: Exception, private: bool = False) -> None:
@@ -226,6 +257,18 @@ class Source(ABC):
         """
         raise NotImplementedError
 
+    def restore_cursor(self, cursor: Cursor, omitted: List[str]) -> Cursor:
+        """The checkpoint *cursor* with the *omitted* parameters again.
+
+        The checkpoint keeps no credential. A source with a URL cursor that
+        held one overrides this: it adds its own key, or returns *cursor* as it
+        is if :meth:`fetch` passes the key with each request. The default stops
+        the run, so that a shorter URL is never fetched.
+        """
+        raise MissingParameterError(
+            f"[{self.name}] the checkpoint has no value for {', '.join(omitted)}, "
+            f"and {type(self).__name__}.restore_cursor does not add it")
+
     # -- engine loop --------------------------------------------------------
     def run(self, output_dir: Optional[Path] = None, *, limit: int = 0) -> int:
         """Harvest until exhausted (or ``limit`` new-or-existing rows reached).
@@ -269,7 +312,7 @@ class Source(ABC):
             LOG.warning("[%s] going on with a gap of %d rows, %d bytes",
                         self.name, lost_rows, lost_bytes)
             ckpt = {**ckpt, "total": total, "size": dataset_size(dataset, output_dir)}
-            save_checkpoint(self.name, ckpt, output_dir)
+            save_checkpoint(self.name, _for_checkpoint(ckpt), output_dir)
         # A saved null cursor marks a complete harvest. A restart would append
         # every row again for a source with no id_field.
         if cursor is None and "cursor" in ckpt:
@@ -280,13 +323,13 @@ class Source(ABC):
                         "again, delete %s", self.name, total,
                         " and ".join(str(f.resolve()) for f in stale))
             return total
-        LOG.info("[%s] resuming: cursor=%s, %d rows already collected",
-                 self.name, redact(repr(cursor)), total)
+        LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
+                 self.name, _storable(cursor, set()), total)
+        if ckpt.get("omitted"):
+            cursor = self.restore_cursor(cursor, ckpt["omitted"])
 
         while True:
             rows, next_cursor = self.fetch(cursor)
-            # the source adds its key at each request, so none is kept
-            cursor, next_cursor = _storable(cursor), _storable(next_cursor)
 
             # What follows the recorded size may be this page, written by a
             # run that stopped before its checkpoint: cut that copy.
@@ -302,18 +345,17 @@ class Source(ABC):
                 seen.update(str(r[self.id_field]) for r in fresh
                             if r.get(self.id_field) not in (None, ""))
             # Record where this page starts before it is written.
-            save_checkpoint(self.name,
-                            {**ckpt, "size": dataset_size(dataset, output_dir)},
-                            output_dir)
+            save_checkpoint(self.name, _for_checkpoint(
+                {**ckpt, "size": dataset_size(dataset, output_dir)}), output_dir)
 
             if fresh:
                 total += append_rows(dataset, fresh, output_dir)
             # Checkpoint the *next* cursor so a restart doesn't re-fetch this page.
             ckpt = {"cursor": next_cursor, "total": total,
                     "size": dataset_size(dataset, output_dir)}
-            save_checkpoint(self.name, ckpt, output_dir)
+            save_checkpoint(self.name, _for_checkpoint(ckpt), output_dir)
             LOG.info("[%s] cursor=%r -> +%d rows (total=%d)",
-                     self.name, cursor, len(fresh), total)
+                     self.name, _storable(cursor, set()), len(fresh), total)
 
             if limit and total >= limit:
                 LOG.info("[%s] limit %d reached", self.name, limit)
