@@ -59,6 +59,7 @@ from harvestkit.credentials import _loggable, _redact_exception, _storable, reda
 from harvestkit.manifest import (
     MAX_FAILED_IDS,
     _manifest_path,
+    cut_names,
     finish_refresh,
     mark_started,
     read_manifest,
@@ -346,9 +347,12 @@ class Source(ABC):
         if cursor is None and "cursor" in ckpt:
             report(dataset, output_dir, feeding, expected, rows=total)
             if "cut" in ckpt and not ("failed" in ckpt or "lost" in ckpt):
+                shared = len(read_manifest(dataset, output_dir)["sources"]) > 1
                 LOG.warning("[%s] the site cut %s short: %d rows, nothing fetched. "
-                            "--refresh asks again and replaces the dataset",
-                            self.name, ", ".join(ckpt["cut"]), total)
+                            "--refresh asks again%s", self.name, cut_names(ckpt["cut"]),
+                            total, ", and replaces the dataset when its other sources "
+                            "are refreshed too" if shared else
+                            " and replaces the dataset")
                 return total
             stale = [_ckpt_path(self.name, output_dir)]
             if not self.id_field:
@@ -452,7 +456,7 @@ class Source(ABC):
         """What the harvest lacks so far: the gap, and the failed items and cut
         parts with those of the page that was just fetched."""
         losses = {"lost": ckpt["lost"]} if "lost" in ckpt else {}
-        cut = list(dict.fromkeys([*ckpt.get("cut", ()), *self._cut]))[:MAX_FAILED_IDS]
+        cut = list(dict.fromkeys([*ckpt.get("cut", ()), *self._cut]))
         self._cut.clear()
         if cut:
             losses["cut"] = cut

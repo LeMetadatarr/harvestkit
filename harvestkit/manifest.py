@@ -27,7 +27,7 @@ import os
 import shutil
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from harvestkit.checkpoint import (
     _ckpt_path,
@@ -74,6 +74,13 @@ def _checkpoints(dataset: str, output_dir: Path,
         if owner == dataset or (owner is None and (
                 name in feeding or name.split(".")[0] in feeding)):
             yield name, ckpt
+
+
+def cut_names(cut: List[str]) -> str:
+    """The first names of the cut parts, and how many there are when more."""
+    named = ", ".join(cut[:MAX_FAILED_IDS])
+    more = len(cut) - MAX_FAILED_IDS
+    return f"{named} and {more} more, {len(cut)} in all" if more > 0 else named
 
 
 def _source_state(ckpt: Dict[str, Any]) -> Dict[str, Any]:
@@ -150,9 +157,25 @@ def report_lost(dataset: str, name: str, output_dir: Path, feeding: Iterable[str
 
 
 def _all_sources(dataset: str, output_dir: Path) -> Dict[str, Dict[str, Any]]:
-    """The sources of the manifest, with what the checkpoints say now."""
-    return {**read_manifest(dataset, output_dir).get("sources", {}),
-            **source_states(dataset, output_dir)}
+    """The sources of the manifest, with what the checkpoints say now, and those
+    that a refresh is putting in place."""
+    sources = {**read_manifest(dataset, output_dir).get("sources", {}),
+               **source_states(dataset, output_dir)}
+    folder = refresh_dir(dataset, output_dir)
+    if not is_damaged(_manifest_path(dataset, folder)):
+        done = read_manifest(dataset, folder)
+        if _replaces(done):  # a stop can leave its rows beside the old manifest
+            sources.update({name: entry for name, entry in done["sources"].items()
+                            if entry["state"] == "partial"})
+    return sources
+
+
+def _replaces(manifest: Dict[str, Any]) -> bool:
+    """Whether the refresh of *manifest* replaces the dataset: it has rows, and
+    each of its sources is complete or cut."""
+    sources = manifest.get("sources", {}).values()
+    return bool(manifest.get("rows") and sources) and all(
+        entry["state"] == "complete" or entry.get("reason") == "cut" for entry in sources)
 
 
 def _rows_missing(dataset: str, output_dir: Path) -> bool:
@@ -187,7 +210,7 @@ def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
                 if entry["reason"] != "cut":
                     text += ", cut"
                 if ids:
-                    text += f" ({', '.join(entry['cut'])})"
+                    text += f" ({cut_names(entry['cut'])})"
             reasons.append(text)
     return "; ".join(reasons)
 
@@ -213,8 +236,11 @@ def start_refresh(dataset: str, name: str, expected: Iterable[str], output_dir: 
                     folder.resolve(), set_aside(folder).name)
     manifest = read_manifest(dataset, folder)
     sources = manifest.get("sources", {})
-    failed = any(entry.get("reason") in ("failed items", "lost rows", "cut")
-                 for source, entry in sources.items()
+    # A cut source starts again only when no other source would lose what it has.
+    ended = not any(entry.get("reason") in ("stopped", "not started")
+                    for entry in sources.values())
+    again = ("failed items", "lost rows", *(("cut",) if ended else ()))
+    failed = any(entry.get("reason") in again for source, entry in sources.items()
                  if source == name or source.startswith(f"{name}."))
     if not sources or manifest["state"] == "complete" or failed:
         # Renamed first: a stop while files are removed leaves no half refresh.
@@ -353,9 +379,7 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
     if is_damaged(manifest):
         return False  # start_refresh sets the folder aside
     done = read_manifest(dataset, folder)
-    sources = done.get("sources", {}).values()
-    if not done.get("rows") or not sources or any(
-            entry["state"] != "complete" and entry.get("reason") != "cut" for entry in sources):
+    if not _replaces(done):
         return False
     move_set_aside(folder, output_dir)
     if _jsonl_path(dataset, folder).exists():
