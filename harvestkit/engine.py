@@ -34,7 +34,7 @@ import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import quote, unquote, unquote_plus
+from urllib.parse import unquote, unquote_plus
 
 from harvestkit.checkpoint import (
     Throttle,
@@ -88,37 +88,16 @@ def _random_token(text: str) -> bool:
                 and re.search("[0-9]", text))
 
 
-# what comes before "key" when the key is a position in a listing
-_PAGING_KEYS = frozenset("""sort order group partition start last next end first prev previous
-page cursor after before from to range row continuation resume scroll sync primary""".split())
 # userinfo, also in a URL without a scheme
 _USERINFO = r"(://|(?<![\w/:])//)[^/?#\s'\"]+@"
 # how deep a URL inside a parameter of a URL is read
 _DEPTH = 3
 _DECODINGS = 8
-# parameters that name a position in a listing, not a credential
-_PAGING = frozenset({"page", "next", "continuation", "cursor", "scroll", "resume", "sync"})
-# names that say "secret"; the other secret words only may mean one
-_SAYS_SECRET = frozenset("""token tokens secret secrets secretkey password passwd pwd passkey
-pass passphrase auth authorization oauth bearer credential credentials jwt sig
-signature""".split())
-_SAYS_SECRET_ENDINGS = ("apikey", "accesskey", "privatekey", "token", "secret",
-                        "password", "passwd", "signature")
-
-
-def _says_secret(name: str) -> bool:
-    """Whether the name alone says that its value is a secret."""
-    if name.lower() == "key":
-        return True
-    for split in (_WORD, _CAPS_WORD):
-        words = [w.lower() for w in split.findall(name)]
-        # "api_key" is the pair "api" "key"
-        words += [a + b for a, b in zip(words, words[1:])]
-        if any(w in _SAYS_SECRET or w.endswith(_SAYS_SECRET_ENDINGS) for w in words):
-            return True
-    return False
-
-
+# The checkpoint leaves out these names only: lower case, without "-", "_" and "$".
+# What is not listed is stored as it is, so that a stopped harvest can resume.
+_CURSOR_SECRETS = frozenset("""apikey accesskey secretkey privatekey accesstoken refreshtoken
+authtoken clientsecret secret password passwd authorization jwt sig signature""".split())
+_CURSOR_USERINFO = re.compile(r"^((?:[a-z][a-z0-9+.-]*:)?//)[^/?#\s]*@", re.IGNORECASE)
 def _mask_path(url: str, private: bool) -> str:
     """*url* (no query) with the credentials of its path masked."""
     if url.startswith("//"):
@@ -165,97 +144,68 @@ def redact(text: str, private: bool = False, depth: int = 0) -> str:
     return _mask_path(text, private)
 
 
-def _may_be_secret(value: str) -> bool:
-    """Whether *value* can be a secret: not short, not a number, and not one
-    plain word such as ``name``."""
-    return len(value) >= 8 and not value.isdigit() and not re.fullmatch("[a-z]+", value)
+def _plain_name(name: str) -> str:
+    return re.sub(r"[-_$]", "", name.lower())
 
 
-def _left_out(name: str, value: str) -> bool:
-    """Whether the checkpoint leaves out the parameter *name*."""
-    if not value or not _secret_name(name):
-        return False
-    words = [w.lower() for w in _WORD.findall(name)]
-    if len(words) > 1 and words[-1] in ("key", "keys"):
-        return words[-2] not in _PAGING_KEYS
-    paging = _PAGING.intersection(w.lower() for w in _WORD.findall(name))
-    if paging:  # "pageToken" is a position, "page_password" is not
-        rest = "_".join(w for w in _WORD.findall(name)
-                        if w.lower() not in paging | {"token"})
-        return _says_secret(rest)
-    return _says_secret(name) or _may_be_secret(value)
-
-
-def _storable(cursor: Any, omitted: set, private: bool = False, depth: int = 0) -> Any:
-    """A copy of *cursor* for the checkpoint and the log, without the
-    credentials of its URLs. The names of what is left out go into *omitted*."""
+def _storable(cursor: Any, omitted: set, declared: Tuple[str, ...] = (),
+              private: bool = False) -> Any:
+    """*cursor* without the credentials that it names: URL userinfo, and the
+    query parameters and dict keys in ``_CURSOR_SECRETS`` or *declared*. A URL
+    query loses ``key`` too. *private* masks all that follows the host of a URL.
+    The names of what is left out go into *omitted*."""
+    names = _CURSOR_SECRETS.union(map(_plain_name, declared))
     if isinstance(cursor, dict):
         kept = {}
         for name, value in cursor.items():
-            scalar = not isinstance(value, (dict, list, tuple))
-            if (isinstance(name, str) and value is not None
-                    and (_says_secret(name) if not scalar else _left_out(name, str(value)))):
+            if isinstance(name, str) and _plain_name(name) in names and value not in (None, ""):
                 omitted.add(name)
             else:
-                kept[name] = _storable(value, omitted, private, depth)
+                kept[name] = _storable(value, omitted, declared, private)
         return kept
     if isinstance(cursor, (list, tuple)):
-        return [_storable(v, omitted, private, depth) for v in cursor]
+        return [_storable(v, omitted, declared, private) for v in cursor]
     if not isinstance(cursor, str):
         return cursor
-    url, userinfo = re.subn(_USERINFO, r"\1", cursor)
-    if userinfo:
+    url = _CURSOR_USERINFO.sub(r"\1", cursor)
+    if url != cursor:
         omitted.add("userinfo")
     # query and fragment pieces, each after its separator
-    path, *pieces = re.split("([?#&;])", url)
-    head = path
-    if "://" in path or path.startswith("/"):
-        head = _mask_path(url if private else path, private)
-        if private:  # all that follows the host is masked, or nothing is there
-            if head != url:
-                omitted.add("path")
-            return head
-        if head != path:
+    head, *pieces = re.split("([?#&;])", url)
+    if private and ("://" in head or head.startswith("/")):
+        masked = _mask_path(url, True)
+        if masked != url:
             omitted.add("path")
+        return masked
+    dropped = False
     for separator, piece in zip(pieces[::2], pieces[1::2]):
-        name, equals, value = piece.partition("=")
-        if _left_out(unquote_plus(name), unquote_plus(value)):
-            omitted.add(unquote_plus(name))
+        name, _, value = piece.partition("=")
+        name = unquote_plus(name)
+        if value and _plain_name(name) in names | {"key"}:
+            omitted.add(name)
+            dropped = True
             continue
-        inner = _inner_url(value)
-        if inner is not None:
-            if not inner or depth >= _DEPTH:
-                omitted.add(unquote_plus(name))
-                continue
-            found: set = set()
-            clean = _storable(inner, found, False, depth + 1)
-            if found:
-                omitted |= found
-                if not unquote_plus(value).startswith("?"):
-                    clean = clean.removeprefix("?")
-                piece = f"{name}{equals}{quote(clean, safe='')}"
-        # the first parameter kept after "?" takes its place
-        if separator in "&;" and not re.search("[?#]", head):
+        # the first parameter kept after a dropped "?" takes its place
+        if dropped and separator in "&;" and not re.search("[?#]", head):
             separator = "?"
         head += separator + piece
     return head
 
 
+def _loggable(cursor: Any, private: bool) -> Any:
+    """*cursor* for a log line, with the wide guess of :func:`redact`: a log
+    that hides too much loses nothing."""
+    if isinstance(cursor, dict):
+        return {name: "***" if _secret_name(str(name)) else _loggable(value, private)
+                for name, value in cursor.items()}
+    if isinstance(cursor, (list, tuple)):
+        return [_loggable(v, private) for v in cursor]
+    return redact(cursor, private) if isinstance(cursor, str) else cursor
+
+
 class MissingParameterError(RuntimeError):
     """The checkpoint left a credential out of the cursor and the source does
     not add it again."""
-
-
-def _for_checkpoint(state: Dict[str, Any], private: bool = False) -> Dict[str, Any]:
-    """*state* with no credential in its cursor, and with the names of the
-    parameters that are left out."""
-    if "cursor" not in state:
-        return state
-    omitted = set(state.get("omitted", ()))
-    state = {**state, "cursor": _storable(state["cursor"], omitted, private)}
-    if omitted:
-        state["omitted"] = sorted(omitted)
-    return state
 
 
 def _redact_exception(exc: Exception, private: bool = False) -> None:
@@ -324,6 +274,9 @@ class Source(ABC):
     #: Keys sit in the URL path, so mask all that follows the host in the log,
     #: the errors and the checkpoint.
     private_url: bool = False
+    #: Names of this source that hold a credential in a cursor, in addition to
+    #: the default list. The checkpoint leaves them out.
+    secret_params: Tuple[str, ...] = ()
 
     def __init__(self, *, delay: Optional[float] = None) -> None:
         if not self.name:
@@ -371,6 +324,22 @@ class Source(ABC):
             f"[{self.name}] the checkpoint has no value for {', '.join(omitted)}, "
             f"and {type(self).__name__}.restore_cursor does not add it")
 
+    def _for_checkpoint(self, state: Dict[str, Any]) -> Dict[str, Any]:
+        """*state* with no credential in its cursor, and with the names of what
+        is left out."""
+        if "cursor" not in state:
+            return state
+        omitted = set(state.get("omitted", ()))
+        cursor = _storable(state["cursor"], omitted, self.secret_params, self.private_url)
+        state = {**state, "cursor": cursor}
+        if omitted:
+            state["omitted"] = sorted(omitted)
+        return state
+
+    def _for_log(self, cursor: Cursor) -> Any:
+        stored = _storable(cursor, set(), self.secret_params, self.private_url)
+        return _loggable(stored, self.private_url)
+
     # -- engine loop --------------------------------------------------------
     def run(self, output_dir: Optional[Path] = None, *, limit: int = 0) -> int:
         """Harvest until exhausted (or ``limit`` new-or-existing rows reached).
@@ -414,7 +383,7 @@ class Source(ABC):
             LOG.warning("[%s] going on with a gap of %d rows, %d bytes",
                         self.name, lost_rows, lost_bytes)
             ckpt = {**ckpt, "total": total, "size": dataset_size(dataset, output_dir)}
-            save_checkpoint(self.name, _for_checkpoint(ckpt, self.private_url), output_dir)
+            save_checkpoint(self.name, self._for_checkpoint(ckpt), output_dir)
         # A saved null cursor marks a complete harvest. A restart would append
         # every row again for a source with no id_field.
         if cursor is None and "cursor" in ckpt:
@@ -426,7 +395,7 @@ class Source(ABC):
                         " and ".join(str(f.resolve()) for f in stale))
             return total
         LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
-                 self.name, _storable(cursor, set(), self.private_url), total)
+                 self.name, self._for_log(cursor), total)
         if ckpt.get("omitted"):
             cursor = self.restore_cursor(cursor, ckpt["omitted"])
 
@@ -447,8 +416,8 @@ class Source(ABC):
                 seen.update(str(r[self.id_field]) for r in fresh
                             if r.get(self.id_field) not in (None, ""))
             # Record where this page starts before it is written.
-            save_checkpoint(self.name, _for_checkpoint(
-                {**ckpt, "size": dataset_size(dataset, output_dir)}, self.private_url),
+            save_checkpoint(self.name, self._for_checkpoint(
+                {**ckpt, "size": dataset_size(dataset, output_dir)}),
                 output_dir)
 
             if fresh:
@@ -456,9 +425,9 @@ class Source(ABC):
             # Checkpoint the *next* cursor so a restart doesn't re-fetch this page.
             ckpt = {"cursor": next_cursor, "total": total,
                     "size": dataset_size(dataset, output_dir)}
-            save_checkpoint(self.name, _for_checkpoint(ckpt, self.private_url), output_dir)
+            save_checkpoint(self.name, self._for_checkpoint(ckpt), output_dir)
             LOG.info("[%s] cursor=%r -> +%d rows (total=%d)",
-                     self.name, _storable(cursor, set(), self.private_url), len(fresh), total)
+                     self.name, self._for_log(cursor), len(fresh), total)
 
             if limit and total >= limit:
                 LOG.info("[%s] limit %d reached", self.name, limit)

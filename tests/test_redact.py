@@ -169,7 +169,7 @@ SECRET_URLS = [
     ("https://user:" + KEY + "@api.example.org/x", "https://api.example.org/x", "userinfo"),
     ("https://" + KEY + "@api.example.org/x?page=2",
      "https://api.example.org/x?page=2", "userinfo"),
-    ("https://api.example.org/x#token=" + KEY, "https://api.example.org/x", "token"),
+    ("https://api.example.org/x#auth_token=" + KEY, "https://api.example.org/x", "auth_token"),
     ("https://api.example.org/x?page=2#access_token=" + KEY,
      "https://api.example.org/x?page=2", "access_token"),
 ]
@@ -263,74 +263,113 @@ def test_verbose_does_not_print_the_url_of_urllib3(tmp_path):
     assert KEY not in done.stdout + done.stderr
 
 
-# names that say secret are left out whatever the value
-ALWAYS = ["key", "Key", "api_key", "apikey", "apiKey", "access_key", "private_key", "token",
-          "access_token", "secret", "client_secret", "password", "passwd", "pwd", "pass",
-          "passphrase", "auth", "bearer", "credential", "jwt", "sig", "signature",
-          "X-Amz-Signature", "data[api.key]"]
-# names that only hold a doubtful word go when the value can be a secret
-DOUBTFUL = ["session", "session_id", "sid", "cookie"]
-ORDINARY_VALUES = ["12345678901", "hunter", "lowercaseword", "2024"]
-
-
-@pytest.mark.parametrize("value", ORDINARY_VALUES + [KEY, "1"])
-@pytest.mark.parametrize("name", ALWAYS)
-def test_a_secret_name_is_left_out_whatever_the_value(tmp_path, caplog, name, value):
-    url = f"https://api.example.org/x?page=2&{name}={value}"
-    source = Linked(url)
-    with caplog.at_level(logging.DEBUG):
-        source.run(tmp_path, limit=2)
-    assert source.asked[1] == url
-    assert checkpoint(tmp_path)["cursor"] == "https://api.example.org/x?page=2"
-    assert checkpoint(tmp_path)["omitted"] == [name]
-    assert f"{name}={value}" not in caplog.text
-    with pytest.raises(MissingParameterError):
-        Linked(url).run(tmp_path)
-
-
-@pytest.mark.parametrize("name", DOUBTFUL)
-def test_a_doubtful_name_goes_only_with_a_value_that_can_be_a_secret(tmp_path, name):
-    for n, value in enumerate(ORDINARY_VALUES + [KEY]):
-        url = f"https://api.example.org/x?{name}={value}"
-        Linked(url).run(tmp_path / str(n), limit=1)
-        stored = checkpoint(tmp_path / str(n))["cursor"]
-        assert stored == ("https://api.example.org/x" if value == KEY else url)
-
-
 TOKEN = "9f8B7c6D5e4F3a2B1c0D9e8Fq"
 
 
-@pytest.mark.parametrize("url, private, stored", [
-    (f"https://api.example.org/v1/{TOKEN}/feed?page=2", False,
-     "https://api.example.org/v1/***/feed?page=2"),
-    (f"/v1/{TOKEN}/feed", False, "/v1/***/feed"),
-    (f"/{TOKEN}", False, "/***"),
-    ("https://api.example.org/u/hunter2?page=2", True, "https://api.example.org/***"),
-    ("/u/hunter2", True, "/***"),
+@pytest.mark.parametrize("url, stored", [
+    ("https://api.example.org/u/hunter2?page=2", "https://api.example.org/***"),
+    ("/u/hunter2", "/***"),
 ])
-def test_a_key_in_the_path_stays_out_of_the_checkpoint_and_the_log(
-        tmp_path, caplog, url, private, stored):
+def test_a_private_url_cursor_keeps_only_the_host(tmp_path, caplog, url, stored):
     source = Linked(url)
-    source.private_url = private
+    source.private_url = True
     with caplog.at_level(logging.DEBUG):
         source.run(tmp_path, limit=2)
     assert source.asked[1] == url
     assert checkpoint(tmp_path)["cursor"] == stored
     assert checkpoint(tmp_path)["omitted"] == ["path"]
-    assert TOKEN not in caplog.text and "hunter2" not in caplog.text
+    assert "hunter2" not in caplog.text
     again = Linked(url)
-    again.private_url = private
+    again.private_url = True
     with pytest.raises(MissingParameterError, match="path"):
         again.run(tmp_path)
 
 
+KEPT, OUT = True, False
+NAMES = [(name, OUT, OUT) for name in [
+    "api_key", "apikey", "apiKey", "API-KEY", "access_key", "secret_key", "private_key",
+    "access_token", "refresh_token", "auth_token", "client_secret", "secret", "$secret",
+    "password", "passwd", "Authorization", "jwt", "sig", "signature"]]
+# name, kept in a URL query, kept in a dict cursor
+NAMES += [("key", OUT, KEPT), ("Key", OUT, KEPT)]
+NAMES += [(name, KEPT, KEPT) for name in [
+    "resumptionToken", "$skiptoken", "pagination_token", "next_page_key", "pageToken",
+    "token", "session", "sid", "auth", "pwd", "pass", "sort_key", "consumer_key", "app_key",
+    "X-Amz-Signature", "monkey", "q"]]
+
+
+@pytest.mark.parametrize("value", ["hunter", "12345678901", KEY])
+@pytest.mark.parametrize("name, in_query, in_dict", NAMES)
+def test_the_checkpoint_leaves_out_listed_names_only(name, in_query, in_dict, value):
+    base = "https://api.example.org/x?page=2"
+    for url, without in [(f"{base}&{name}={value}", base), (f"/x?{name}={value}&p=1", "/x?p=1")]:
+        omitted = set()
+        assert _storable(url, omitted) == (url if in_query else without)
+        assert omitted == (set() if in_query else {name})
+    for cursor, without in [({name: value, "p": 1}, {"p": 1}),
+                            ([{"n": ({name: value},)}], [{"n": [{}]}])]:
+        omitted = set()
+        stored = _storable(cursor, omitted)
+        assert stored == (json.loads(json.dumps(cursor)) if in_dict else without)
+        assert omitted == (set() if in_dict else {name})
+
+
+BASE64 = "/9j4AAQSkZJRgABAQ+Ab/9f8B7c6D5e4F3a2B1c0D9e8Fq=="
+
+
 @pytest.mark.parametrize("cursor", [
-    "https://api.example.org", "https://api.example.org/games/the-9th-gate?page=2",
-    f"opaque/{TOKEN}",
+    BASE64, "//" + BASE64, f"/v1/{TOKEN}/feed", TOKEN, f"opaque/{TOKEN}", "a&b;c#d",
+    "https://api.example.org", "https://api.example.org/x?api_key=&page=2",
+    "https://api.example.org/x?next=" + quote("https://api.example.org/y?api_key=1", safe=""),
+    [BASE64, 12345678901, None],
 ])
-def test_a_plain_cursor_is_stored_as_it_is(tmp_path, cursor):
+def test_any_other_value_is_stored_exactly(cursor):
+    omitted = set()
+    assert _storable(cursor, omitted) == cursor and not omitted
+
+
+@pytest.mark.parametrize("cursor", [
+    "https://api.example.org/x?resumptionToken=" + KEY,
+    "https://api.example.org/x?$skiptoken=" + KEY,
+    "https://api.example.org/x?pagination_token=hunter",
+    "https://api.example.org/x?next_page_key=" + KEY,
+    "https://api.example.org/x?pageToken=CAUQAA0123",
+    {"resumptionToken": KEY, "next_page_key": "hunter", "key": "k1"},
+    BASE64,
+])
+def test_a_stopped_harvest_resumes_at_the_exact_cursor(tmp_path, cursor):
     Linked(cursor).run(tmp_path, limit=1)
-    assert checkpoint(tmp_path)["cursor"] == cursor and "omitted" not in checkpoint(tmp_path)
+    again = Linked(cursor)
+    again.run(tmp_path, limit=2)
+    assert again.asked == [cursor]
+    assert "omitted" not in checkpoint(tmp_path)
+
+
+class Declaring(Linked):
+    secret_params = ("X-Amz-Signature", "t")
+
+
+@pytest.mark.parametrize("cursor, stored, omitted", [
+    ("https://api.example.org/x?T=hunter&page=2", "https://api.example.org/x?page=2", "T"),
+    ({"x_amz_signature": "hunter", "page": 2}, {"page": 2}, "x_amz_signature"),
+])
+def test_a_source_declares_its_own_secret_names(tmp_path, caplog, cursor, stored, omitted):
+    with caplog.at_level(logging.DEBUG):
+        Declaring(cursor).run(tmp_path, limit=2)
+    assert checkpoint(tmp_path)["cursor"] == stored
+    assert checkpoint(tmp_path)["omitted"] == [omitted]
+    assert "hunter" not in caplog.text
+
+
+@pytest.mark.parametrize("cursor", [
+    "https://api.example.org/x?token=hunter", {"session": "hunter"},
+    [{"consumer_key": "hunter"}], f"https://api.example.org/v1/{TOKEN}/feed",
+])
+def test_the_log_hides_more_than_the_checkpoint(tmp_path, caplog, cursor):
+    with caplog.at_level(logging.DEBUG):
+        Linked(cursor).run(tmp_path, limit=2)
+    assert checkpoint(tmp_path)["cursor"] == cursor
+    assert "hunter" not in caplog.text and TOKEN not in caplog.text
 
 
 VALUES = ["hunter", "12345678901", KEY]
@@ -360,57 +399,13 @@ def _exposed(text):
 
 
 @pytest.mark.parametrize("url", SECRET_CASES)
-def test_every_secret_case_is_gone_from_the_checkpoint_and_the_error_text(url):
-    omitted = set()
-    stored = _storable(url, omitted)
-    assert omitted and not _exposed(stored), stored
+def test_every_secret_case_is_gone_from_the_error_text(url):
     assert not _exposed(redact(f"401 for url: {url}" if "://" in url else f"'{url}'"))
-
-
-@pytest.mark.parametrize("name", ["sort_key", "order_key", "group_key", "partition_key",
-                                  "start_key", "last_key", "next_key", "ExclusiveStartKey",
-                                  "nextPageKey", "page_token", "monkey", "author", "q"])
-@pytest.mark.parametrize("value", VALUES + ["name"])
-def test_a_paging_name_stays_in_the_checkpoint(name, value):
-    if name in ("monkey", "author", "q") and value != "name":
-        value = "name"
-    url = f"https://api.example.org/x?{name}={value}"
-    if name == "page_token" and value == "hunter":
-        value = "name"
-    omitted = set()
-    assert _storable(url, omitted) == url and not omitted
 
 
 @pytest.mark.parametrize("url", [
     "https://api.example.org/x?next=" + quote("https://api.example.org/y?page=3", safe=""),
-    "https://api.example.org/x?cursor=CAUQAA%3D%3D", "//api.example.org/x?page=2",
-    "https://api.example.org/x?filter=a%3D1",
+    "https://api.example.org/x?cursor=CAUQAA%3D%3D", "https://api.example.org/x?filter=a%3D1",
 ])
-def test_an_ordinary_value_stays_as_it_is(url):
-    omitted = set()
-    assert _storable(url, omitted) == url and not omitted
+def test_an_ordinary_value_stays_in_the_error_text(url):
     assert redact(url) == url
-
-
-@pytest.mark.parametrize("cursor, stored, omitted", [
-    ((1, "https://api.example.org/x?token=hunter"), [1, "https://api.example.org/x"],
-     ["token"]),
-    ([{"a": ({"b": "https://api.example.org/x?api_key=hunter"},)}],
-     [{"a": [{"b": "https://api.example.org/x"}]}], ["api_key"]),
-    ({"api_key": "hunter", "page": 2}, {"page": 2}, ["api_key"]),
-    ({"n": {"client_secret": 12345}, "password": ["hunter"]}, {"n": {}},
-     ["client_secret", "password"]),
-    ({"partition": 1, "session": 2024, "next_key": KEY}, None, []),
-])
-def test_a_cursor_is_walked_at_each_depth(tmp_path, caplog, cursor, stored, omitted):
-    source = Linked(cursor)
-    with caplog.at_level(logging.DEBUG):
-        source.run(tmp_path, limit=2)
-    assert source.asked[1] == cursor  # the live cursor stays exact
-    state = checkpoint(tmp_path)
-    assert state["cursor"] == (cursor if stored is None else stored)
-    assert state.get("omitted", []) == omitted
-    assert "hunter" not in caplog.text
-    if omitted:
-        with pytest.raises(MissingParameterError, match=omitted[0]):
-            Linked(cursor).run(tmp_path)

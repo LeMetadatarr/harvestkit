@@ -31,11 +31,27 @@ run with an error, also after a complete harvest. To start again, delete the
 dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`, or
 set `accept_gap = True` on the source.
 
-The checkpoint and the log hold no credential of a URL cursor: userinfo,
-token-like path segments and secret parameters are left out, and the checkpoint
-names them in `omitted`. A source that needs them at a resume adds them in
-`restore_cursor()`; by default the run stops with `MissingParameterError`. Set
-`private_url` when a key in the path does not look random.
+### Credentials in a cursor
+
+The checkpoint leaves out these parts of a cursor, and names them in `omitted`:
+
+- the userinfo of a URL
+- a query parameter of a URL, or a key of a dict cursor at any depth, with one of
+  these names: `apikey`, `accesskey`, `secretkey`, `privatekey`, `accesstoken`,
+  `refreshtoken`, `authtoken`, `clientsecret`, `secret`, `password`, `passwd`,
+  `authorization`, `jwt`, `sig`, `signature`. A URL query also loses `key`.
+- with `private_url`, all that follows the host of a URL
+
+Names are compared in lower case, without `-`, `_` and `$`. All other values are
+stored as they are: **a key under another name in a cursor is stored unless the
+source declares it** in `secret_params`, a tuple of names.
+
+A source that needs the omitted parts at a resume adds them in
+`restore_cursor()`. By default the run stops with `MissingParameterError`.
+
+Log lines and request errors hide more: they mask each name and path segment
+that can be a secret. A source that calls `requests` itself, not `get_json()` or
+`get_text()`, must pass its error texts through `harvestkit.redact()`.
 
 ## Dataset format
 
