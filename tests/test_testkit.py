@@ -753,7 +753,8 @@ class HoldsASet(Unavailable):
         super().__init__(message, status, retry_after)
         if ids is None:
             ids = set(range(38))
-            ids -= set(range(1, 37))
+            for number in range(1, 37):  # one by one: the table stays large
+                ids.discard(number)
             ids |= {0, 8, 16}
         self.args = (message, status, retry_after, ids)
 
