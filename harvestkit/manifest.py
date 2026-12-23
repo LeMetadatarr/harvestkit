@@ -110,12 +110,13 @@ def start_refresh(dataset: str, name: str, shared: Iterable[str], output_dir: Pa
     """The folder where source *name* collects *dataset* again.
 
     Its manifest names each source that feeds the dataset, so that the refresh
-    is complete only when each one ran. A refresh that reached its end without
-    being complete starts again.
+    is complete only when each one ran. A refresh that reached its end but could
+    not replace the dataset starts again.
     """
     folder = refresh_dir(dataset, output_dir)
-    sources = read_manifest(dataset, folder).get("sources", {})
-    if not sources or sources.get(name, {}).get("reason") in ("failed items", "lost rows"):
+    manifest = read_manifest(dataset, folder)
+    sources = manifest.get("sources", {})
+    if not sources or manifest["state"] == "complete" or sources.get(name, {}).get("reason") in ("failed items", "lost rows"):
         # Renamed first: a stop while files are removed leaves no half refresh.
         discarded = output_dir / f"{dataset}.discarded"
         if discarded.exists():
@@ -131,13 +132,15 @@ def start_refresh(dataset: str, name: str, shared: Iterable[str], output_dir: Pa
 
 
 def finish_refresh(dataset: str, output_dir: Path) -> bool:
-    """Put the files of a complete refresh in place. False when there is none.
+    """Put the files of a complete refresh in place. False when there is none,
+    or when it has no rows: that is a fault of the source, not a new dataset.
 
     The manifest goes last. While it is in the folder, a stop is not final: the
     next call moves the files that are left.
     """
     folder = refresh_dir(dataset, output_dir)
-    if read_manifest(dataset, folder).get("state") != "complete":
+    done = read_manifest(dataset, folder)
+    if done.get("state") != "complete" or not done.get("rows"):
         return False
     manifest = _manifest_path(dataset, folder)
     for path in sorted(folder.rglob("*")):

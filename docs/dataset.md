@@ -118,9 +118,10 @@ complete
 ```
 
 A dataset with several sources is replaced when each of them was refreshed. A
-refresh that ends with failed items does not replace the dataset: its files stay
+refresh that ends with failed items, or with no rows, does not replace the dataset: its files stay
 in the folder, and the next `--refresh` starts again. The files that a source
-keeps in `self._output_dir` are collected again too. A source with its own
+keeps in `self._output_dir` are collected again too, and an old file that the
+refresh does not write stays. A source with its own
 `run()` has no `--refresh` until its `run()` accepts `refresh`.
 
 ### Credentials in a cursor

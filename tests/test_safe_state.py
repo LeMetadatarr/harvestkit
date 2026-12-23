@@ -5,6 +5,7 @@ import json
 import os
 import re
 import signal
+import sys
 import types
 from pathlib import Path
 
@@ -329,6 +330,19 @@ def test_a_refresh_with_failed_items_does_not_replace_and_starts_again(tmp_path)
     assert {r["edition"] for r in rows(tmp_path)} == {3}
 
 
+def test_a_refresh_without_rows_does_not_replace_and_starts_again(tmp_path):
+    class Empty(Letters):
+        def fetch(self, cursor):
+            return [], None
+    make().run(tmp_path)
+    for _ in range(2):
+        Empty().run(tmp_path, refresh=True)
+        assert ids(tmp_path) == "abcde"
+        assert manifest(tmp_path)["rows"] == 5
+    make(edition=2).run(tmp_path, refresh=True)
+    assert {r["edition"] for r in rows(tmp_path)} == {2}
+
+
 def test_a_shared_dataset_is_replaced_when_each_source_is_refreshed(tmp_path, monkeypatch):
     make().run(tmp_path)
     More().run(tmp_path)
@@ -375,33 +389,31 @@ def test_refresh_on_the_command_line(tmp_path, capsys):
 
 # --- publish --------------------------------------------------------------------
 
-@pytest.fixture
-def no_hub(monkeypatch):
-    """Loading the publisher packages means that the manifest was accepted."""
-    class Accepted(Exception):
-        pass
+class Accepted(Exception):
+    """The dataset passed the check of the manifest."""
 
-    def load():
+
+@pytest.fixture(autouse=True)
+def no_publisher_packages(monkeypatch):
+    def refuse(**_):
         raise Accepted
-    import sys
     module = sys.modules["harvestkit.publish"]
     monkeypatch.setattr(module, "_import_deps", lambda: None)
     monkeypatch.setattr(module, "_datasets", types.SimpleNamespace(
-        Features=lambda _: load()), raising=False)
-    return Accepted
+        Value=str, Sequence=list, List=list, Features=lambda _: refuse()), raising=False)
 
 
 @pytest.mark.parametrize("with_manifest", [True, False])
-def test_publish_refuses_a_partial_dataset(tmp_path, no_hub, with_manifest):
+def test_publish_refuses_a_partial_dataset(tmp_path, with_manifest):
     make().run(tmp_path, limit=2)
     if not with_manifest:  # as 0.1.5a1 leaves it
         (tmp_path / "letters_manifest.json").unlink()
     with pytest.raises(ValueError, match=r"letters is partial: letters: stopped.*allow_partial=True"):
         publish("letters", license="cc0-1.0", output_dir=tmp_path)
-    with pytest.raises(no_hub):
+    with pytest.raises(Accepted):
         publish("letters", license="cc0-1.0", output_dir=tmp_path, allow_partial=True)
     make().run(tmp_path)
-    with pytest.raises(no_hub):
+    with pytest.raises(Accepted):
         publish("letters", license="cc0-1.0", output_dir=tmp_path)
 
 

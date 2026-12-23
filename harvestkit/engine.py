@@ -64,6 +64,7 @@ from harvestkit.manifest import (
 
 LOG = logging.getLogger("metadatarr.scrapers")
 
+
 class MissingParameterError(RuntimeError):
     """The checkpoint left a credential out of the cursor and the source does
     not add it again."""
@@ -156,7 +157,7 @@ class Source(ABC):
         the rows that the dataset has are dropped.
         """
         dataset = self.dataset_name or self.name
-        if self.private_url and self.id_field and (
+        if "path" in omitted and self.private_url and self.id_field and (
                 len(self._seen - {""}) == count_rows(dataset, self._output_dir)):
             LOG.warning("[%s] the checkpoint keeps no private URL, so the harvest starts "
                         "again from its first page", self.name)
@@ -225,7 +226,8 @@ class Source(ABC):
             open_sources = [name for name, entry in read_manifest(dataset, folder)["sources"].items()
                             if entry["state"] == "partial"]
             LOG.warning("[%s] the old dataset stays, because the refresh in %s is not "
-                        "complete for: %s", self.name, folder.resolve(), ", ".join(open_sources))
+                        "complete for: %s", self.name, folder.resolve(),
+                        ", ".join(open_sources) or "it has no rows")
         return total
 
     def _harvest(self, dataset: str, output_dir: Path, limit: int) -> int:
