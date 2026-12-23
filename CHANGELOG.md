@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.0a1](https://github.com/LeMetadatarr/harvestkit/tree/0.5.0a1) (2026-12-23)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.4.1a1...0.5.0a1)
+
+**Merged pull requests:**
+
+- feat: record a harvest that the site cuts short [\#35](https://github.com/LeMetadatarr/harvestkit/pull/35) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.4.1a1](https://github.com/LeMetadatarr/harvestkit/tree/0.4.1a1) (2026-12-23)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.4.0a1...0.4.1a1)
