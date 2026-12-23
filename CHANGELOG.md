@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.3a1](https://github.com/LeMetadatarr/harvestkit/tree/0.3.3a1) (2026-12-23)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.3.2a1...0.3.3a1)
+
+**Merged pull requests:**
+
+- fix: keep the old file when a refresh would drop its rows [\#28](https://github.com/LeMetadatarr/harvestkit/pull/28) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.3.2a1](https://github.com/LeMetadatarr/harvestkit/tree/0.3.2a1) (2026-12-23)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.3.1a2...0.3.2a1)
