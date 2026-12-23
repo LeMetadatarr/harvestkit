@@ -13,7 +13,8 @@ import pytest
 import requests
 from urllib.parse import quote, unquote_plus
 
-from harvestkit.engine import MissingParameterError, PaginatedJSONSource, _storable, redact
+from harvestkit.credentials import _storable
+from harvestkit.engine import MissingParameterError, PaginatedJSONSource, redact
 
 KEY = "DUMMYSECRET123"
 

@@ -21,6 +21,7 @@ Options:
     --private            Create/keep the dataset private (default: private)
     --public             Make the dataset public
     --token TOKEN        HF token (default: reads HF_TOKEN env or huggingface-cli login)
+    --allow-partial      Push a dataset that is not complete
     --dry-run            Parse + validate but don't push
 
 Requirements:
@@ -40,6 +41,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional
 
 from harvestkit.checkpoint import count_rows, default_output_dir
+from harvestkit.manifest import why_partial
 
 LOG = logging.getLogger("metadatarr.scrapers")
 
@@ -337,6 +339,7 @@ def publish(
     private: bool = True,
     token: Optional[str] = None,
     dry_run: bool = False,
+    allow_partial: bool = False,
 ) -> str:
     """Publish {output_dir}/{name}.jsonl to HuggingFace.
 
@@ -350,6 +353,9 @@ def publish(
     card. An existing card keeps its text: only its licence keys change.
 
     The card is uploaded before the data, so no data is up without a licence.
+
+    A dataset whose manifest says ``partial`` raises ``ValueError`` before any
+    upload, unless ``allow_partial`` is set.
     """
     if license or not dry_run:
         _check_license(license, license_name, license_link)
@@ -362,6 +368,12 @@ def publish(
     jsonl_path = output_dir / f"{name}.jsonl"
     if not jsonl_path.exists():
         raise FileNotFoundError(f"No JSONL file found at {jsonl_path}")
+    reason = why_partial(name, output_dir)
+    if reason and not allow_partial:
+        raise ValueError(
+            f"the dataset {name} is partial: {reason}. Complete the harvest, or push "
+            "the part with allow_partial=True (command line: --allow-partial)."
+        )
 
     n_rows = count_rows(name, output_dir)
     print(f"Loading {n_rows:,} rows from {jsonl_path} …", flush=True)
@@ -459,6 +471,8 @@ def main() -> None:
     ap.add_argument("--private", dest="private", action="store_true", default=True)
     ap.add_argument("--public", dest="private", action="store_false")
     ap.add_argument("--token", default=os.environ.get("HF_TOKEN"))
+    ap.add_argument("--allow-partial", action="store_true",
+                    help="push a dataset that is not complete")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -477,6 +491,7 @@ def main() -> None:
         private=args.private,
         token=args.token,
         dry_run=args.dry_run,
+        allow_partial=args.allow_partial,
     )
 
 

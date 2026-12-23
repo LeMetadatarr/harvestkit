@@ -16,12 +16,15 @@ also includes `harvestkit.publish`, which pushes the JSONL file to Hugging Face
 Datasets.
 
 A run of a complete harvest returns at once and fetches nothing. It logs a
-warning with the full path of each file to delete to harvest again:
+warning. To harvest again, use [`--refresh`](#refresh), or delete the files that
+the warning names:
 `{name}_checkpoint.json`, and for a source without an `id_field` also the
 dataset file, because no deduplication stops a second copy of each row.
 
 A crash can stop a run while it writes. The next run cuts off a part of a row
-at the end of the dataset file and fetches its page again. Deduplication drops
+at the end of the dataset file and fetches its page again. It never removes a
+whole row. A source that appends to other JSONL files in `self._output_dir`
+names them in `sidecars`, and the run repairs their last line too. Deduplication drops
 the repeated rows. For a source without an `id_field`, the checkpoint records
 where the page starts, and the run cuts off the copy of the page. A page that
 the upstream changed in the meantime stays twice.
@@ -30,6 +33,95 @@ A dataset that holds fewer rows or bytes than its checkpoint records stops the
 run with an error, also after a complete harvest. To start again, delete the
 dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`, or
 set `accept_gap = True` on the source.
+
+The checkpoint and the manifest are each replaced in one step. A damaged
+checkpoint or manifest stops the run with `MissingDataError`.
+
+### Complete or partial
+
+`{name}_manifest.json` says whether the dataset is `complete` or `partial`. It
+is `partial` from the first page. It is `complete` when each source that feeds
+the dataset reached its end and left nothing out.
+
+```json
+{
+  "dataset": "tvmaze_shows",
+  "sources": {
+    "tvmaze_shows": {
+      "state": "partial",
+      "reason": "failed items",
+      "failed": {"count": 2, "ids": ["17", "93"]}
+    }
+  },
+  "state": "partial",
+  "rows": 71250
+}
+```
+
+| `reason` | Meaning |
+| -------- | ------- |
+| `stopped` | The source did not reach its end. Run it again. |
+| `failed items` | `fetch()` called `self.item_failed(item_id)` for items that it could not get. `failed` has their count and the first 20 ids. |
+| `lost rows` | The run went on with `--accept-gap`, or the dataset file of a shared dataset was deleted. |
+| `not started` | Only in a refresh: the source did not run yet. |
+
+`rows` is absent while a run writes. In Python, `harvestkit.read_manifest(name,
+folder)` gives the manifest. Do not run two sources of one shared dataset at the
+same time.
+
+`publish` refuses a `partial` dataset. `allow_partial=True` (`--allow-partial`)
+pushes it. Without a manifest, the checkpoint of the same name decides, and a
+file without both is accepted.
+
+### Refresh
+
+`--refresh`, or `run(refresh=True)`, collects all again in the folder
+`{name}.refresh`. The dataset stays as it is until the new one is complete. Then
+the new files replace the old ones. When a refresh stops, the next `--refresh`
+continues it, and a run without the flag goes on with the old dataset.
+
+```python
+# squares.py
+from pathlib import Path
+from harvestkit import Source, read_manifest
+
+class Squares(Source):
+    name = "squares"
+    default_delay = 0
+    power = 2
+
+    def fetch(self, cursor):
+        rows = [{"n": n, "value": n ** self.power} for n in range(cursor, cursor + 2)]
+        return rows, cursor + 2 if cursor < 4 else None
+
+folder = Path("datasets")
+Squares().run(folder, limit=2)
+print(read_manifest("squares", folder)["state"])
+Squares().run(folder)
+print(read_manifest("squares", folder)["state"])
+
+cubes = Squares()
+cubes.power = 3
+cubes.run(folder, refresh=True, limit=2)
+print((folder / "squares.jsonl").read_text().splitlines()[2])
+cubes.run(folder, refresh=True)
+print((folder / "squares.jsonl").read_text().splitlines()[2])
+```
+
+It prints:
+
+```text
+partial
+complete
+{"n": 2, "value": 4}
+{"n": 2, "value": 8}
+```
+
+A dataset with several sources is replaced when each of them was refreshed. A
+refresh that ends with failed items does not replace the dataset: its files stay
+in the folder, and the next `--refresh` starts again. The files that a source
+keeps in `self._output_dir` are collected again too. A source with its own
+`run()` has no `--refresh` until its `run()` accepts `refresh`.
 
 ### Credentials in a cursor
 
@@ -49,6 +141,12 @@ source declares it** in `secret_params`, a tuple of names.
 A source that needs the omitted parts at a resume adds them in
 `restore_cursor()`. By default the run stops with `MissingParameterError`.
 
+With `private_url` a URL cursor loses its position. When the source has an
+`id_field` and each row has an id, a run that continues starts again from the
+first page and drops the rows that the dataset has. To continue at the exact
+page, use a cursor that is not a URL, for example the page number, and build the
+URL in `fetch()`.
+
 Log lines and request errors hide more: they mask each name and path segment
 that can be a secret. A source that calls `requests` itself, not `get_json()` or
 `get_text()`, must pass its error texts through `harvestkit.redact()`.
@@ -64,6 +162,7 @@ Core files written to the output directory:
 | ---- | ------- |
 | `{name}.jsonl` | Dataset rows, one JSON object per line. |
 | `{name}_checkpoint.json` | Resume cursor and row total. |
+| `{name}_manifest.json` | `complete` or `partial`, and why. |
 
 The row schema is defined by each `Source` subclass. A minimal row might look
 like this:

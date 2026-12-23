@@ -20,6 +20,7 @@ from harvestkit.engine import (
     register,
     run_cli,
 )
+from harvestkit.manifest import read_manifest
 from harvestkit.publish import publish
 from harvestkit.version import __version__
 
@@ -37,5 +38,6 @@ __all__ = [
     "redact",
     "Throttle",
     "publish",
+    "read_manifest",
     "__version__",
 ]
