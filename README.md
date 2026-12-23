@@ -63,6 +63,11 @@ python -m harvestkit --list
 python -m harvestkit tvmaze_shows
 ```
 
+`{name}_manifest.json` beside the dataset says whether it is `complete` or
+`partial`, and `publish` warns about a partial one. `--refresh` collects all again
+and replaces the dataset only when the new one is complete. See
+[docs/dataset.md](docs/dataset.md).
+
 harvestkit itself registers no sources — it's a library. `--list` prints
 nothing until a client has imported its scrapers into the process.
 
@@ -99,6 +104,12 @@ python -m harvestkit.publish --name tvmaze_shows --license cc-by-sa-4.0 \
 `collection` is looked up in `harvestkit.publish.COLLECTIONS` (a plain dict
 mapping collection keys to HF repo-id prefixes) to build
 `{org}/{prefix}-{name}`. Pass `repo_id=...` to override entirely.
+
+## Client test kit
+
+`harvestkit.testkit` checks that a client package follows the client contract
+of the org, against a local fake web server. See
+[docs/testkit.md](docs/testkit.md).
 
 ## Checkpoint location
 

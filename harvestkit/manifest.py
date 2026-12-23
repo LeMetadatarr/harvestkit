@@ -1,0 +1,289 @@
+"""The manifest of a dataset, and the folder of a refresh.
+
+``{dataset}_manifest.json`` says whether the dataset is ``complete`` or
+``partial``, with the state of each source that feeds it::
+
+    {"dataset": "games", "state": "partial",
+     "sources": {"games": {"state": "partial", "reason": "failed items",
+                           "failed": {"count": 1, "ids": ["17"]}}},
+     "rows": 5120}
+
+A dataset that a run is writing has no ``rows``. A refresh that kept rows which
+no known source wrote counts them in ``kept_rows``. Rows without an id are not
+merged: the old file stays beside the new one.
+
+The sources of a dataset are those with a checkpoint for it, and those that
+:meth:`harvestkit.engine.Source.sources_of_dataset` names.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import os
+import shutil
+from collections import Counter
+from pathlib import Path
+from typing import Any, Dict, Iterable, Iterator, Optional, Tuple
+
+from harvestkit.checkpoint import (
+    _ckpt_path,
+    _jsonl_path,
+    count_rows,
+    end_last_line,
+    is_damaged,
+    load_existing_ids,
+    read_json,
+    save_checkpoint,
+    set_aside,
+    sync,
+    write_atomic,
+)
+
+LOG = logging.getLogger("metadatarr.scrapers")
+
+#: How many ids of failed items the checkpoint and the manifest keep.
+MAX_FAILED_IDS = 20
+
+_SUFFIX = "_checkpoint.json"
+
+
+def _manifest_path(dataset: str, output_dir: Path) -> Path:
+    return output_dir / f"{dataset}_manifest.json"
+
+
+def read_manifest(dataset: str, output_dir: Path) -> Dict[str, Any]:
+    """The manifest of *dataset*, or {} when it has none."""
+    return read_json(_manifest_path(dataset, output_dir))
+
+
+def _checkpoints(dataset: str, output_dir: Path,
+                 feeding: Iterable[str]) -> Iterator[Tuple[str, Dict[str, Any]]]:
+    """The checkpoints of *dataset*. One of an older version records no dataset:
+    it counts when its name, or its name up to a dot, is in *feeding*."""
+    feeding = {dataset, *feeding}
+    for path in sorted(output_dir.glob(f"*{_SUFFIX}")):
+        name = path.name[:-len(_SUFFIX)]
+        # A damaged one is left for the run of its source.
+        ckpt = {} if is_damaged(path) else read_json(path)
+        owner = ckpt.get("dataset")
+        if owner == dataset or (owner is None and (
+                name in feeding or name.split(".")[0] in feeding)):
+            yield name, ckpt
+
+
+def _source_state(ckpt: Dict[str, Any]) -> Dict[str, Any]:
+    if ckpt.get("cursor", 0) is not None:
+        reason = "stopped"
+    elif "failed" in ckpt:
+        reason = "failed items"
+    elif "lost" in ckpt:
+        reason = "lost rows"
+    else:
+        return {"state": "complete"}
+    losses = {key: ckpt[key] for key in ("failed", "lost") if key in ckpt}
+    return {"state": "partial", "reason": reason, **losses}
+
+
+def source_states(dataset: str, output_dir: Path, feeding: Iterable[str] = (),
+                  expected: Iterable[str] = ()) -> Dict[str, Dict[str, Any]]:
+    """The state of each source of *dataset*. One of *expected* without a
+    checkpoint did not start."""
+    states = {name: _source_state(ckpt)
+              for name, ckpt in _checkpoints(dataset, output_dir, feeding)}
+    for name in expected:
+        states.setdefault(name, {"state": "partial", "reason": "not started"})
+    return dict(sorted(states.items()))
+
+
+def _write(dataset: str, sources: Dict[str, Dict[str, Any]], output_dir: Path,
+           rows: Optional[int] = None, kept: int = 0) -> None:
+    states = {entry["state"] for entry in sources.values()}
+    manifest = {"dataset": dataset, "sources": sources,
+                "state": "complete" if states == {"complete"} else "partial"}
+    if rows is not None:
+        manifest["rows"] = rows
+    old = read_manifest(dataset, output_dir)
+    if kept or old.get("kept_rows"):
+        manifest["kept_rows"] = kept or old["kept_rows"]
+    if manifest != old:
+        write_atomic(_manifest_path(dataset, output_dir),
+                     json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+
+
+def report(dataset: str, output_dir: Path, feeding: Iterable[str],
+           expected: Iterable[str] = (), rows: Optional[int] = None,
+           carry: bool = True) -> None:
+    """Write the manifest from the checkpoints.
+
+    In the folder of a refresh, the sources that the manifest names stay, unless
+    *carry* is false.
+    """
+    if carry and output_dir.name == refresh_dir(dataset, output_dir).name:
+        expected = {*expected, *read_manifest(dataset, output_dir).get("sources", {})}
+    _write(dataset, source_states(dataset, output_dir, feeding, expected), output_dir, rows)
+
+
+def mark_started(name: str, dataset: str, output_dir: Path) -> None:
+    """Record, before the first fetch, that source *name* feeds *dataset*."""
+    ckpt = read_json(_ckpt_path(name, output_dir))
+    if ckpt.get("dataset") != dataset:
+        save_checkpoint(name, {**ckpt, "dataset": dataset}, output_dir)
+
+
+def report_lost(dataset: str, name: str, output_dir: Path, feeding: Iterable[str]) -> None:
+    """The dataset is empty: the other sources that wrote rows are not complete."""
+    for other, ckpt in list(_checkpoints(dataset, output_dir, feeding)):
+        if other != name and ckpt.get("total"):
+            ckpt.pop("added", None)
+            save_checkpoint(other, {**ckpt, "lost": ckpt["total"]}, output_dir)
+
+
+def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
+    """Why *dataset* is not complete, or "". The checkpoints tell what an older
+    version did not write in a manifest."""
+    sources = {**read_manifest(dataset, output_dir).get("sources", {}),
+               **source_states(dataset, output_dir)}
+    reasons = []
+    rows = read_manifest(dataset, output_dir).get("rows")
+    if rows is not None and count_rows(dataset, output_dir) < rows:
+        reasons.append(f"the file has {count_rows(dataset, output_dir)} of {rows} rows")
+    for name, entry in sources.items():
+        if entry["state"] == "partial":
+            text = f"{name}: {entry['reason']}"
+            if "failed" in entry:
+                text += f", {entry['failed']['count']} failed"
+                if ids:
+                    text += f" ({', '.join(entry['failed']['ids'])})"
+            if "lost" in entry:
+                text += f", at least {entry['lost']} rows lost"
+            reasons.append(text)
+    return "; ".join(reasons)
+
+
+# ---------------------------------------------------------------------------
+# Refresh
+# ---------------------------------------------------------------------------
+
+def refresh_dir(dataset: str, output_dir: Path) -> Path:
+    return output_dir / f"{dataset}.refresh"
+
+
+def start_refresh(dataset: str, name: str, expected: Iterable[str], output_dir: Path) -> Path:
+    """The folder where source *name* collects *dataset* again.
+
+    Its manifest names each source of *expected*, so that the refresh is complete
+    only when each one ran. A refresh that reached its end but could not replace
+    the dataset starts again.
+    """
+    folder = refresh_dir(dataset, output_dir)
+    if is_damaged(_manifest_path(dataset, folder)):
+        LOG.warning("the manifest in %s is damaged, the folder is now %s",
+                    folder.resolve(), set_aside(folder).name)
+    manifest = read_manifest(dataset, folder)
+    sources = manifest.get("sources", {})
+    failed = any(entry.get("reason") in ("failed items", "lost rows")
+                 for source, entry in sources.items()
+                 if source == name or source.startswith(f"{name}."))
+    if not sources or manifest["state"] == "complete" or failed:
+        # Renamed first: a stop while files are removed leaves no half refresh.
+        discarded = output_dir / f"{dataset}.discarded"
+        if discarded.exists():
+            shutil.rmtree(discarded)
+        if folder.exists():
+            os.replace(folder, discarded)
+            shutil.rmtree(discarded)
+        folder.mkdir()
+    report(dataset, folder, (), expected, carry=False)
+    return folder
+
+
+def _row_id(line: str, id_field: str) -> Optional[str]:
+    try:
+        value = json.loads(line).get(id_field)
+    except (ValueError, AttributeError):
+        return None
+    return None if value in (None, "") else str(value)
+
+
+def _keep_unknown_rows(dataset: str, id_field: str, feeding: Iterable[str],
+                       output_dir: Path, folder: Path,
+                       sources: Dict[str, Dict[str, Any]]) -> None:
+    """Keep the rows of the old dataset that no checkpoint accounts for.
+
+    With ids, the old rows whose id the new dataset lacks are added to it. A row
+    without an id cannot be matched: it is not added, and the old file is renamed
+    and stays beside the new one, as for a dataset without ids.
+    """
+    def added(where: Path) -> int:
+        return sum(ckpt.get("added", 0)
+                   for _, ckpt in _checkpoints(dataset, where, feeding))
+
+    old = _jsonl_path(dataset, output_dir)
+    unknown = count_rows(dataset, output_dir) - added(output_dir)
+    if unknown <= 0:
+        return
+    if not id_field:
+        aside = set_aside(old, "kept")
+        LOG.warning("%d rows of %s are of no known source; the old file is now %s",
+                    unknown, old.name, aside.name)
+        return
+    end_last_line(dataset, folder)
+    new = _jsonl_path(dataset, folder)
+    ids = load_existing_ids(dataset, id_field, folder) - {""}
+    blank: Counter = Counter()  # rows without an id that only the old file has
+    with open(old, encoding="utf-8") as source, open(new, "a", encoding="utf-8",
+                                                    newline="\n") as target:
+        for line in source:
+            line = line.rstrip("\n")
+            if not line.strip():
+                continue
+            value = _row_id(line, id_field)
+            if value is None:
+                blank[line] += 1
+            elif value not in ids:
+                target.write(line + "\n")
+    with open(new, encoding="utf-8") as fh:
+        blank -= Counter(line.rstrip("\n") for line in fh)
+    # Counted from the files, so that a second try after a stop gives the same.
+    rows = count_rows(dataset, folder)
+    kept = max(rows - added(folder), 0)
+    _write(dataset, sources, folder, rows, kept)
+    if kept:
+        LOG.warning("%d rows of %s are of no known source; the refresh keeps the %d "
+                    "that it did not collect", unknown, old.name, kept)
+    # Rows that an earlier refresh kept are not a reason to set the file aside.
+    if blank and unknown > read_manifest(dataset, output_dir).get("kept_rows", 0):
+        # Last: a stop before this line does all of the above again.
+        LOG.warning("%d rows of %s have no id and are not in the new dataset; the "
+                    "old file is now %s", sum(blank.values()), old.name,
+                    set_aside(old, "kept").name)
+
+
+def finish_refresh(dataset: str, output_dir: Path, id_field: str,
+                   feeding: Iterable[str]) -> bool:
+    """Put the files of a complete refresh in place. False when there is none,
+    or when it has no rows: that is a fault of the source, not a new dataset.
+
+    The manifest goes last. While it is in the folder, a stop is not final: the
+    next call moves the files that are left.
+    """
+    folder = refresh_dir(dataset, output_dir)
+    manifest = _manifest_path(dataset, folder)
+    if is_damaged(manifest):
+        return False  # start_refresh sets the folder aside
+    done = read_manifest(dataset, folder)
+    if done.get("state") != "complete" or not done.get("rows"):
+        return False
+    if _jsonl_path(dataset, folder).exists():
+        _keep_unknown_rows(dataset, id_field, feeding, output_dir, folder,
+                           done["sources"])
+    files = [p for p in sorted(folder.rglob("*"))
+             if p.is_file() and p != manifest and p.suffix != ".tmp"]
+    sync(*files, manifest)
+    for path in files:
+        target = output_dir / path.relative_to(folder)
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(path, target)
+    os.replace(manifest, _manifest_path(dataset, output_dir))
+    shutil.rmtree(folder)
+    return True
