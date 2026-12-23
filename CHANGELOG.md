@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1a1](https://github.com/LeMetadatarr/harvestkit/tree/0.3.1a1) (2026-12-23)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.3.0a1...0.3.1a1)
+
+**Merged pull requests:**
+
+- fix: compare the contract class and cause, and send a long Retry-After in the test kit [\#20](https://github.com/LeMetadatarr/harvestkit/pull/20) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.3.0a1](https://github.com/LeMetadatarr/harvestkit/tree/0.3.0a1) (2026-12-23)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.2.0a1...0.3.0a1)
