@@ -105,6 +105,12 @@ python -m harvestkit.publish --name tvmaze_shows --license cc-by-sa-4.0 \
 mapping collection keys to HF repo-id prefixes) to build
 `{org}/{prefix}-{name}`. Pass `repo_id=...` to override entirely.
 
+## Client test kit
+
+`harvestkit.testkit` checks that a client package follows the client contract
+of the org, against a local fake web server. See
+[docs/testkit.md](docs/testkit.md).
+
 ## Checkpoint location
 
 Datasets and checkpoints default to `~/.cache/metadatarr/scrapers` — kept
