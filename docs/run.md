@@ -53,7 +53,7 @@ complete
 - When a refresh stops, the next `--refresh` continues it. A run without the option goes on with the old dataset.
 - A dataset with several sources is replaced when each of them was refreshed.
 - A refresh that ends with failed items, or with no rows, does not replace the dataset. Its files stay in the folder, and the next `--refresh` starts again.
-- A source that the site cut short, see [A site that cuts the catalogue short](write-a-source.md#a-site-that-cuts-the-catalogue-short), does not stop the replacement. The manifest stays `partial` with the reason `cut`, and `publish` treats the dataset as partial. The old file stays when the new one lacks some of its rows, also when the `row_options` are equal.
+- A source that the site cut short, see [A site that cuts the catalogue short](write-a-source.md#a-site-that-cuts-the-catalogue-short), does not stop the replacement. The manifest stays `partial` with the reason `cut`, and `publish` treats the dataset as partial. The old file stays when the new one lacks some of its rows, also when the `row_options` are equal. With an `id_field`, only a missing id counts.
 - The files that a source keeps in `self._output_dir` are collected again, and an old file that the refresh does not write stays.
 - For a source that was renamed or removed, rename its file `{source}_checkpoint.json`, in the dataset folder and in `{name}.refresh`, for example to `{source}_checkpoint.json.removed`. Otherwise the refresh waits for it.
 - A refresh replaces the rows of its sources. When the new dataset lacks rows of the old one, the old file stays as `{name}.jsonl.kept-1`, or the next free number, with a warning. See [Options that select rows](#options-that-select-rows).

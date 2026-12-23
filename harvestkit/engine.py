@@ -345,6 +345,11 @@ class Source(ABC):
         # every row again for a source with no id_field.
         if cursor is None and "cursor" in ckpt:
             report(dataset, output_dir, feeding, expected, rows=total)
+            if "cut" in ckpt and not ("failed" in ckpt or "lost" in ckpt):
+                LOG.warning("[%s] the site cut %s short: %d rows, nothing fetched. "
+                            "--refresh asks again and replaces the dataset",
+                            self.name, ", ".join(ckpt["cut"]), total)
+                return total
             stale = [_ckpt_path(self.name, output_dir)]
             if not self.id_field:
                 stale.append(_jsonl_path(dataset, output_dir))

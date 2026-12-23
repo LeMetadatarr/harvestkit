@@ -149,16 +149,32 @@ def report_lost(dataset: str, name: str, output_dir: Path, feeding: Iterable[str
             save_checkpoint(other, {**ckpt, "lost": ckpt["total"]}, output_dir)
 
 
+def _all_sources(dataset: str, output_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """The sources of the manifest, with what the checkpoints say now."""
+    return {**read_manifest(dataset, output_dir).get("sources", {}),
+            **source_states(dataset, output_dir)}
+
+
+def _rows_missing(dataset: str, output_dir: Path) -> bool:
+    rows = read_manifest(dataset, output_dir).get("rows")
+    return rows is not None and count_rows(dataset, output_dir) < rows
+
+
+def only_cut(dataset: str, output_dir: Path) -> bool:
+    """Whether a site that cut a source short is all that makes *dataset* partial."""
+    reasons = {entry["reason"] for entry in _all_sources(dataset, output_dir).values()
+               if entry["state"] == "partial"}
+    return reasons == {"cut"} and not _rows_missing(dataset, output_dir)
+
+
 def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
     """Why *dataset* is not complete, or "". The checkpoints tell what an older
     version did not write in a manifest."""
-    sources = {**read_manifest(dataset, output_dir).get("sources", {}),
-               **source_states(dataset, output_dir)}
     reasons = []
-    rows = read_manifest(dataset, output_dir).get("rows")
-    if rows is not None and count_rows(dataset, output_dir) < rows:
+    if _rows_missing(dataset, output_dir):
+        rows = read_manifest(dataset, output_dir)["rows"]
         reasons.append(f"the file has {count_rows(dataset, output_dir)} of {rows} rows")
-    for name, entry in sources.items():
+    for name, entry in _all_sources(dataset, output_dir).items():
         if entry["state"] == "partial":
             text = f"{name}: {entry['reason']}"
             if "failed" in entry:

@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional
 
 from harvestkit.checkpoint import count_rows, default_output_dir
-from harvestkit.manifest import why_partial
+from harvestkit.manifest import only_cut, why_partial
 
 LOG = logging.getLogger("metadatarr.scrapers")
 
@@ -391,7 +391,12 @@ def publish(
         raise FileNotFoundError(f"No JSONL file found at {jsonl_path}")
     reason = why_partial(name, output_dir)
     if reason and require_complete:
-        raise ValueError(f"the dataset {name} is partial: {reason}. Complete the harvest.")
+        advice = "Complete the harvest."
+        if only_cut(name, output_dir):
+            advice = ("The site gives no more than this, so another run cannot complete "
+                      "it. Harvest a narrower selection or use another source, or publish "
+                      "it as partial: leave out --require-complete (require_complete=False).")
+        raise ValueError(f"the dataset {name} is partial: {reason}. {advice}")
     if reason:
         LOG.warning("the dataset %s is partial: %s", name, reason)
     partial = why_partial(name, output_dir, ids=False)  # no item ids in the card
