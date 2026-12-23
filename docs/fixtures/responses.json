@@ -1,0 +1,6 @@
+[
+  {"url": "https://api.example.com/shows", "query": {"limit": 2, "skip": 0}, "status": 200,
+   "body": {"results": [{"id": 1, "title": "First Show"}, {"id": 2, "title": "Second Show"}]}},
+  {"url": "https://api.example.com/shows", "query": {"limit": 2, "skip": 2}, "status": 200,
+   "body": {"results": [{"id": 3, "title": "Third Show"}]}}
+]

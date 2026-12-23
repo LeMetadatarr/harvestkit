@@ -1,122 +1,70 @@
 # harvestkit
+<!-- agent-hint
+covers: what harvestkit does, install, one example, links
+source: harvestkit/engine.py, harvestkit/__init__.py, pyproject.toml
+generated: no
+verify: python ../.github/scripts/check_examples.py
+see: docs/index.md
+-->
 
-Resumable bulk-dataset harvesting engine — checkpoint, dedup, paginate,
-throttle — for [LeMetadatarr](https://github.com/LeMetadatarr) source
-clients. Extracted from [metadatarr](https://github.com/TigreGotico/metadatarr)'s
-scraper engine into its own standalone package.
-
-Every harvester walks the same skeleton: resume from a saved cursor, fetch a
-page, map raw records to flat rows, dedup by an id field, append to JSONL,
-checkpoint, throttle, repeat. `harvestkit` captures that skeleton once so a
-concrete scraper only has to answer two questions:
-
-- `Source.initial_cursor()` — where a fresh run starts.
-- `Source.fetch(cursor)` — given a cursor, return `(rows, next_cursor)`; a
-  `next_cursor` of `None` means the harvest is complete.
+harvestkit collects a catalogue into a JSONL file. It saves its position after each page, so a run that stops can continue. A source client writes only how to fetch one page.
 
 ## Install
 
+Python 3.11 or later.
+
 ```bash
-pip install harvestkit
-# or, for the HuggingFace publisher:
-pip install "harvestkit[hf]"
-# or, for Cloudflare-guarded sources:
-pip install "harvestkit[stealth]"
+git clone https://github.com/LeMetadatarr/harvestkit
+cd harvestkit
+uv venv
+source .venv/bin/activate
+uv pip install --prerelease=allow .
 ```
 
-## Usage
+The extra `hf` installs the Hugging Face publisher. The extra `stealth` installs `unblock_requests` for a source that needs it: `uv pip install --prerelease=allow ".[hf,stealth]"`.
 
-Most JSON REST catalogues need nothing more than `PaginatedJSONSource`: set
-`base`/`results_key`/`page_size` and implement `map_row`. HTML catalogues use
-`PaginatedHTMLSource`. Anything stranger overrides `Source.fetch` directly and
-still gets resume/dedup/checkpoint for free.
+## Example
+
+The API and its two pages are made up.
 
 ```python
-from harvestkit import PaginatedJSONSource, register, run_cli
+from pathlib import Path
+from harvestkit import PaginatedJSONSource
 
-@register
-class TVMazeShows(PaginatedJSONSource):
-    name = "tvmaze_shows"
+
+class Shows(PaginatedJSONSource):
+    name = "shows"
     id_field = "id"
-    base = "https://api.tvmaze.com/shows"
-    results_key = ""  # top-level list
-    page_size = 250
+    base = "https://api.example.com/shows"
+    page_size = 2
 
     def map_row(self, record):
-        return {"id": record["id"], "name": record["name"]}
+        return {"id": record["id"], "name": record["title"]}
 
-if __name__ == "__main__":
-    run_cli(TVMazeShows)
+
+print(Shows().run(Path("out")))
+print(Path("out/shows.jsonl").read_text(), end="")
 ```
 
-Run it:
-
-```bash
-python -m my_client tvmaze_shows --limit 1000
+```text
+3
+{"id": 1, "name": "First Show"}
+{"id": 2, "name": "Second Show"}
+{"id": 3, "name": "Third Show"}
 ```
 
-Or, once a client module has imported and registered its `Source` subclasses,
-dispatch by name through harvestkit's own CLI:
+## Documentation
 
-```bash
-python -m harvestkit --list
-python -m harvestkit tvmaze_shows
-```
+| Page | Content |
+| :--- | :--- |
+| [Index](docs/index.md) | The reading order |
+| [Write a source](docs/write-a-source.md) | The source classes and the command line |
+| [Run a harvest](docs/run.md) | Resume, gaps and refresh |
+| [Dataset files](docs/dataset.md) | Rows, manifest, complete or partial |
+| [Publish](docs/publish.md) | Push a dataset to Hugging Face |
+| [Credentials](docs/credentials.md) | What the checkpoint and the log hide |
+| [Client test kit](docs/testkit.md) | Check a client package against the client contract |
 
-`{name}_manifest.json` beside the dataset says whether it is `complete` or
-`partial`, and `publish` warns about a partial one. `--refresh` collects all again
-and replaces the dataset only when the new one is complete. See
-[docs/dataset.md](docs/dataset.md).
-
-harvestkit itself registers no sources — it's a library. `--list` prints
-nothing until a client has imported its scrapers into the process.
-
-## Publishing to HuggingFace
-
-```python
-from harvestkit import publish
-
-publish(
-    "tvmaze_shows",
-    license="cc-by-sa-4.0",
-    source_name="TVmaze",
-    source_url="https://www.tvmaze.com",
-    attribution="Data provided by TVmaze.com, licensed under CC BY-SA 4.0.",
-    collection="media-metadata",
-    org="LeData",
-)
-```
-
-`license` is required to push, and harvestkit never chooses one: read the terms
-of the source first. Use a
-[Hugging Face licence id](https://huggingface.co/docs/hub/repositories-licenses).
-For any other licence, pass `license="other"` with `license_name` and
-`license_link`. The source and attribution arguments are optional, and they go
-on a new dataset card. An existing card keeps its text, and only its licence
-keys change; see [docs/dataset.md](docs/dataset.md) for the accepted forms. The
-command takes the same values:
-
-```bash
-python -m harvestkit.publish --name tvmaze_shows --license cc-by-sa-4.0 \
-    --source-name TVmaze --source-url https://www.tvmaze.com
-```
-
-`collection` is looked up in `harvestkit.publish.COLLECTIONS` (a plain dict
-mapping collection keys to HF repo-id prefixes) to build
-`{org}/{prefix}-{name}`. Pass `repo_id=...` to override entirely.
-
-## Client test kit
-
-`harvestkit.testkit` checks that a client package follows the client contract
-of the org, against a local fake web server. See
-[docs/testkit.md](docs/testkit.md).
-
-## Checkpoint location
-
-Datasets and checkpoints default to `~/.cache/metadatarr/scrapers` — kept
-as-is for back-compat with existing metadatarr-era datasets on disk. Override
-with `Source.run(output_dir=...)` or `--output`.
-
-## License
+## Licence
 
 Apache-2.0.

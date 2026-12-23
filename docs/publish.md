@@ -1,0 +1,51 @@
+# Publish
+<!-- agent-hint
+covers: publish, licence, card, collections, partial datasets
+source: harvestkit/publish.py
+generated: no
+verify: python ../.github/scripts/check_examples.py
+see: dataset.md
+-->
+
+`harvestkit.publish` pushes `{name}.jsonl` to a Hugging Face dataset. It needs the extra `hf`.
+
+```bash
+uv pip install --prerelease=allow ".[hf]"
+python -m harvestkit.publish --name shows --output out --dry-run
+python -m harvestkit.publish --name shows --output out --license cc-by-nc-sa-4.0 --source-name Example --source-url https://example.com
+```
+
+A dry run builds the dataset and uploads nothing. The same values go to the function:
+
+```py
+from harvestkit import publish
+
+publish("shows", license="cc-by-nc-sa-4.0", source_name="Example", source_url="https://example.com")
+```
+
+| Option | Default | Effect |
+| :--- | :--- | :--- |
+| `--name` | | Name of the dataset file |
+| `--output` | `~/.cache/metadatarr/scrapers` | Folder of the file |
+| `--license` | | Hugging Face licence id. An upload needs it |
+| `--license-name`, `--license-link` | | Name and link, for `--license other` only |
+| `--source-name`, `--source-url`, `--attribution` | | Text of a card that does not exist yet |
+| `--collection` | `media-metadata` | Also `drugs-and-substances` |
+| `--org` | `LeData` | Namespace |
+| `--repo` | `{org}/{collection}-{name}` | Repo id. `_` in the name becomes `-` |
+| `--public` | private | Make the dataset public |
+| `--token` | `HF_TOKEN`, or the saved login | Hugging Face token |
+| `--require-complete` | off | Refuse a partial dataset |
+
+## Licence
+
+harvestkit chooses no licence, because it depends on the terms of the source. Pass a [Hugging Face licence id](https://huggingface.co/docs/hub/repositories-licenses). For another licence, pass `other` with a name and a link. The name is an id such as `my-license-1.0`, with lower-case letters and digits joined by `-` or `.`. The link is an `http(s)` URL without spaces, or `LICENSE` or `LICENSE.md` for a file of the dataset repo. Without a licence, `publish` raises `ValueError` before any upload.
+
+## Card
+
+The card goes up before the data. When the repo has a card, `publish` changes only its licence keys and, for a partial dataset, its state lines. The row count and the field list stay as they are, and the source options are not written: edit the card for those. A header that does not parse as YAML raises before any upload.
+
+A partial dataset is pushed with a warning, and the card says that it is partial. A file with fewer rows than the manifest records is partial also. Without a manifest, the checkpoints decide.
+
+---
+[← Prev](dataset.md) · [Home](index.md) · [Next →](credentials.md)
