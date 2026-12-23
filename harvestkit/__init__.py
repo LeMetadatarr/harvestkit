@@ -10,6 +10,7 @@ from harvestkit.engine import (
     PaginatedHTMLSource,
     PaginatedJSONSource,
     PartitionedJSONSource,
+    ReplyError,
     Source,
     MissingDataError,
     Throttle,
@@ -25,7 +26,7 @@ from harvestkit.publish import publish
 from harvestkit.version import __version__
 
 __all__ = [
-    "Source", "MissingDataError",
+    "Source", "MissingDataError", "ReplyError",
     "PaginatedJSONSource",
     "PartitionedJSONSource",
     "PaginatedHTMLSource",

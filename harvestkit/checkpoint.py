@@ -11,10 +11,13 @@ load_existing_ids() to rebuild the dedup-set from already-written rows.
 from __future__ import annotations
 
 import json
+import logging
 import os
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Set
+
+LOG = logging.getLogger("metadatarr.scrapers")
 
 _DEFAULT_OUTPUT = Path.home() / ".cache" / "metadatarr" / "scrapers"
 
@@ -36,31 +39,52 @@ def _ckpt_path(name: str, output_dir: Path) -> Path:
 
 
 def write_atomic(path: Path, text: str) -> None:
-    """Replace *path* in one step, so that a stop leaves the old or the new file."""
+    """Replace *path* in one step, so that a killed run leaves the old or the new file."""
     tmp = path.with_name(path.name + ".tmp")
     with open(tmp, "w", encoding="utf-8", newline="\n") as fh:
         fh.write(text)
         fh.flush()
-        os.fsync(fh.fileno())
     os.replace(tmp, path)
 
 
-def read_json(path: Path) -> Dict[str, Any]:
-    """The JSON object in *path*, or {} when there is no file.
+def sync(*paths: Path) -> None:
+    """Put the files that exist on the disk."""
+    for path in paths:
+        if path.is_file():
+            with open(path, "rb") as fh:
+                os.fsync(fh.fileno())
 
-    Raises:
-        MissingDataError: the file is not a whole JSON object.
-    """
+
+def is_damaged(path: Path) -> bool:
+    """Whether *path* exists and is not a whole JSON object."""
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        return not isinstance(json.loads(path.read_text(encoding="utf-8")), dict)
+    except FileNotFoundError:
+        return False
+    except ValueError:
+        return True
+
+
+def set_aside(path: Path, why: str = "damaged") -> Path:
+    """Rename *path* to a free name beside it. Nothing is removed."""
+    number = 1
+    while (target := path.with_name(f"{path.name}.{why}-{number}")).exists():
+        number += 1
+    os.replace(path, target)
+    return target
+
+
+def read_json(path: Path) -> Dict[str, Any]:
+    """The JSON object in *path*, or {} when there is none.
+
+    A damaged file is renamed, with a warning.
+    """
+    if is_damaged(path):
+        LOG.warning("%s is damaged, it is now %s", path.resolve(), set_aside(path).name)
+    try:
+        return json.loads(path.read_text(encoding="utf-8"))
     except FileNotFoundError:
         return {}
-    except ValueError:
-        data = None
-    if not isinstance(data, dict):
-        raise MissingDataError(f"{path.resolve()} is damaged. To start again, delete it "
-                               "and the dataset beside it.")
-    return data
 
 
 # ---------------------------------------------------------------------------
@@ -91,9 +115,8 @@ def append_rows(name: str, rows: Iterable[Dict[str, Any]], output_dir: Path) -> 
         for row in rows:
             fh.write(_line(row))
             count += 1
-        # The checkpoint that follows must not reach the disk before the rows.
+        # To the operating system, so that a killed run keeps the rows.
         fh.flush()
-        os.fsync(fh.fileno())
     return count
 
 

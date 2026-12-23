@@ -30,18 +30,44 @@ where the page starts, and the run cuts off the copy of the page. A page that
 the upstream changed in the meantime stays twice.
 
 A dataset that holds fewer rows or bytes than its checkpoint records stops the
-run with an error, also after a complete harvest. To start again, delete the
-dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`, or
-set `accept_gap = True` on the source.
+run with an error, also after a complete harvest. To start again, move the
+dataset file and the checkpoint away. To go on with the gap, pass
+`--accept-gap`, or set `accept_gap = True` on the source.
 
-The checkpoint and the manifest are each replaced in one step. A damaged
-checkpoint or manifest stops the run with `MissingDataError`.
+The checkpoint and the manifest are each replaced in one step. A run flushes its
+writes to the operating system, so a killed process loses nothing. It puts the
+files on the disk at its end, and before a refresh replaces a dataset.
+
+A damaged checkpoint or manifest does not stop a run. The file is renamed to
+`<file>.damaged-1`, with a warning. For a damaged checkpoint the source starts
+again from its first page and drops the rows that the dataset has. When the rows
+cannot be told apart by id, the dataset is renamed to `{name}.jsonl.kept-1` and
+is collected again. A damaged manifest is written again from the checkpoints. No
+row is deleted.
+
+### The end of a catalogue
+
+`PaginatedJSONSource` reads the end from a short list or an empty list at
+`results_key`. A reply without a list there, such as an error text, raises
+`ReplyError`. For an API that leaves the key out of its empty last page, set
+`missing_key_is_end = True`. An empty `results_key` means that the reply is the
+list itself.
+
+`PaginatedHTMLSource` reads the end from a page without rows. A block page has
+no rows also. Set `list_selector` to a CSS selector that each page of the
+catalogue has: a page without rows and without it raises `ReplyError`. Without a
+selector, only a first page without rows raises.
 
 ### Complete or partial
 
 `{name}_manifest.json` says whether the dataset is `complete` or `partial`. It
-is `partial` from the first page. It is `complete` when each source that feeds
-the dataset reached its end and left nothing out.
+is `partial` before the first fetch. It is `complete` when each source of the
+dataset reached its end and left nothing out. The sources of a dataset are those
+with a checkpoint for it.
+
+A source that writes under several names, one for each query, returns all of
+them from `sources_of_dataset()`. A query that did not run then shows in the
+manifest.
 
 ```json
 {
@@ -62,16 +88,16 @@ the dataset reached its end and left nothing out.
 | -------- | ------- |
 | `stopped` | The source did not reach its end. Run it again. |
 | `failed items` | `fetch()` called `self.item_failed(item_id)` for items that it could not get. `failed` has their count and the first 20 ids. |
-| `lost rows` | The run went on with `--accept-gap`, or the dataset file of a shared dataset was deleted. |
-| `not started` | Only in a refresh: the source did not run yet. |
+| `lost rows` | The run went on with `--accept-gap`, or the dataset file of a shared dataset was gone. |
+| `not started` | A source of `sources_of_dataset()`, or of a refresh, did not run yet. |
 
 `rows` is absent while a run writes. In Python, `harvestkit.read_manifest(name,
 folder)` gives the manifest. Do not run two sources of one shared dataset at the
 same time.
 
-`publish` refuses a `partial` dataset. `allow_partial=True` (`--allow-partial`)
-pushes it. Without a manifest, the checkpoint of the same name decides, and a
-file without both is accepted.
+`publish` pushes a `partial` dataset with a warning, and the dataset card says
+that it is partial. `require_complete=True` (`--require-complete`) refuses it.
+Without a manifest, the checkpoints decide.
 
 ### Refresh
 
@@ -118,11 +144,25 @@ complete
 ```
 
 A dataset with several sources is replaced when each of them was refreshed. A
-refresh that ends with failed items, or with no rows, does not replace the dataset: its files stay
-in the folder, and the next `--refresh` starts again. The files that a source
-keeps in `self._output_dir` are collected again too, and an old file that the
-refresh does not write stays. A source with its own
-`run()` has no `--refresh` until its `run()` accepts `refresh`.
+refresh that ends with failed items, or with no rows, does not replace the
+dataset: its files stay in the folder, and the next `--refresh` starts again.
+The files that a source keeps in `self._output_dir` are collected again too, and
+an old file that the refresh does not write stays.
+
+For a source that was renamed or removed, rename its file
+`{source}_checkpoint.json`, in the dataset folder and in `{name}.refresh`, for
+example to `{source}_checkpoint.json.removed`. The next `--refresh` then does not
+wait for it.
+
+A refresh keeps the rows that no checkpoint accounts for, such as the rows of
+such a source, or of a harvest by an older version. With an `id_field`, the old
+rows that the refresh did not collect are added to the new dataset, and the
+manifest counts them in `kept_rows`. Without an `id_field`, the old file stays
+beside the new one as `{name}.jsonl.kept-1`.
+
+On the command line, `--refresh` also works for a source with its own `run()`,
+when that `run()` uses the harvest of the engine. Another one ends with a message,
+and the dataset is unchanged.
 
 ### Credentials in a cursor
 

@@ -34,7 +34,7 @@ import logging
 import time
 from abc import ABC, abstractmethod
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Tuple
 
 from harvestkit.checkpoint import (
     MissingDataError,
@@ -47,22 +47,33 @@ from harvestkit.checkpoint import (
     dataset_size,
     default_output_dir,
     end_last_line,
+    is_damaged,
     load_checkpoint,
     load_existing_ids,
     save_checkpoint,
+    set_aside,
+    sync,
     tail_ids,
 )
 from harvestkit.credentials import _loggable, _redact_exception, _storable, redact
 from harvestkit.manifest import (
     MAX_FAILED_IDS,
+    _manifest_path,
     finish_refresh,
+    mark_started,
     read_manifest,
+    report,
     report_lost,
-    report_source,
+    source_states,
     start_refresh,
 )
 
 LOG = logging.getLogger("metadatarr.scrapers")
+
+
+class ReplyError(RuntimeError):
+    """A reply that does not have the list of rows: an error text or a block
+    page, not the end of the catalogue."""
 
 
 class MissingParameterError(RuntimeError):
@@ -166,6 +177,17 @@ class Source(ABC):
             f"[{self.name}] the checkpoint has no value for {', '.join(omitted)}, "
             f"and {type(self).__name__}.restore_cursor does not add it")
 
+    def sources_of_dataset(self) -> Iterable[str]:
+        """The names under which this source writes its dataset, when they are
+        more than one: a source that changes :attr:`name` for each query names
+        them all here, so that a query that did not run shows in the manifest."""
+        return ()
+
+    def _feeding(self, dataset: str) -> set:
+        """The registered sources of *dataset*."""
+        return {name for name, cls in _REGISTRY.items()
+                if (cls.dataset_name or name) == dataset}
+
     def item_failed(self, item_id: Any) -> None:
         """Call this in :meth:`fetch` for an item that it leaves out because it
         could not get it. The manifest then says ``partial`` and names the item."""
@@ -206,36 +228,85 @@ class Source(ABC):
         output_dir = Path(output_dir or default_output_dir())
         output_dir.mkdir(parents=True, exist_ok=True)
         dataset = self.dataset_name or self.name
+        if refresh:
+            return self._refresh(output_dir, lambda folder, expected: self._harvest(
+                dataset, folder, limit, expected))
         # A stop while the files of a complete refresh were put in place.
-        replaced = finish_refresh(dataset, output_dir)
-        if not refresh:
-            return self._harvest(dataset, output_dir, limit)
-        if replaced:
+        finish_refresh(dataset, output_dir, self.id_field, self._feeding(dataset))
+        return self._harvest(dataset, output_dir, limit)
+
+    def _refresh(self, output_dir: Path, collect: Callable[[Path, set], int],
+                 own_run: bool = False) -> int:
+        """Collect all again with *collect* in a folder of its own, and replace
+        the dataset when each of its sources is complete."""
+        dataset = self.dataset_name or self.name
+        feeding = self._feeding(dataset)
+        if finish_refresh(dataset, output_dir, self.id_field, feeding):
             LOG.info("[%s] the refresh was complete, its files are now in place", self.name)
             return count_rows(dataset, output_dir)
-
-        shared = {name for name, cls in _REGISTRY.items()
-                  if (cls.dataset_name or name) == dataset
-                  and _ckpt_path(name, output_dir).exists()}
-        folder = start_refresh(dataset, self.name, shared, output_dir)
-        total = self._harvest(dataset, folder, limit)
+        expected = {*source_states(dataset, output_dir, feeding), *self.sources_of_dataset()}
+        # A source with its own run() may write under other names only.
+        if not own_run:
+            expected.add(self.name)
+        folder = start_refresh(dataset, self.name, expected, output_dir)
+        try:
+            total = collect(folder, expected)
+        except Exception:
+            if own_run and not any(folder.glob("*_checkpoint.json")):
+                LOG.error("[%s] --refresh cannot use the run() of this source, and the "
+                          "dataset is unchanged: run it without --refresh", self.name)
+            raise
         self._output_dir = output_dir
-        if finish_refresh(dataset, output_dir):
+        report(dataset, folder, feeding, expected, rows=count_rows(dataset, folder),
+               carry=False)
+        if finish_refresh(dataset, output_dir, self.id_field, feeding):
             LOG.info("[%s] the refresh replaced the dataset", self.name)
+        elif own_run and not any(folder.glob("*_checkpoint.json")):
+            raise SystemExit(
+                f"[{self.name}] the run() of this source writes no checkpoint, so "
+                "--refresh cannot tell that it is complete. The dataset is unchanged: "
+                "run it without --refresh")
         else:
-            open_sources = [name for name, entry in read_manifest(dataset, folder)["sources"].items()
+            open_sources = [name for name, entry in
+                            read_manifest(dataset, folder)["sources"].items()
                             if entry["state"] == "partial"]
             LOG.warning("[%s] the old dataset stays, because the refresh in %s is not "
-                        "complete for: %s", self.name, folder.resolve(),
-                        ", ".join(open_sources) or "it has no rows")
+                        "complete for: %s. For a source that was renamed or removed, "
+                        "rename its file {name}_checkpoint.json in %s and in the "
+                        "refresh folder, then refresh again", self.name, folder.resolve(),
+                        ", ".join(open_sources) or "it has no rows", output_dir.resolve())
         return total
 
-    def _harvest(self, dataset: str, output_dir: Path, limit: int) -> int:
+    def _set_aside_damaged(self, dataset: str, output_dir: Path) -> None:
+        """Rename a damaged checkpoint, so that the source starts again. A
+        dataset whose rows cannot be told apart by id is renamed too."""
+        checkpoint = _ckpt_path(self.name, output_dir)
+        if not is_damaged(checkpoint):
+            return
+        data = _jsonl_path(dataset, output_dir)
+        if data.exists():
+            end_last_line(dataset, output_dir)
+            ids = (load_existing_ids(dataset, self.id_field, output_dir) - {""}
+                   if self.id_field else set())
+            if len(ids) != count_rows(dataset, output_dir):
+                # Before the checkpoint: a stop here must not append each row again.
+                LOG.warning("[%s] the dataset is now %s, and is collected again",
+                            self.name, set_aside(data, "kept").name)
+        LOG.warning("[%s] %s is damaged, it is now %s; the harvest starts again from "
+                    "its first page", self.name, checkpoint.resolve(),
+                    set_aside(checkpoint).name)
+
+    def _harvest(self, dataset: str, output_dir: Path, limit: int,
+                 expected: Iterable[str] = ()) -> int:
         # Exposed so fetch() can resolve sidecar paths (cached bulk downloads,
         # sibling datasets) without re-plumbing output_dir through the cursor.
         self._output_dir = output_dir
         self._failed.clear()
+        self._set_aside_damaged(dataset, output_dir)
+        feeding = self._feeding(dataset)
+        expected = {*expected, *self.sources_of_dataset()}
         # Checkpoint is keyed by `name`; the JSONL dataset by `dataset`.
+        mark_started(self.name, dataset, output_dir)
         ckpt = load_checkpoint(self.name, output_dir)
         cursor = ckpt.get("cursor", self.initial_cursor())
         for file in (dataset, *self.sidecars):
@@ -249,16 +320,17 @@ class Source(ABC):
         total = count_rows(dataset, output_dir)
         ckpt = self._check_gap(ckpt, dataset, total, output_dir)
         if not total:
-            report_lost(dataset, self.name, output_dir)
+            report_lost(dataset, self.name, output_dir, feeding)
+            ckpt.pop("added", None)
         # A saved null cursor marks a complete harvest. A restart would append
         # every row again for a source with no id_field.
         if cursor is None and "cursor" in ckpt:
-            report_source(dataset, self.name, ckpt, output_dir, rows=total)
+            report(dataset, output_dir, feeding, expected, rows=total)
             stale = [_ckpt_path(self.name, output_dir)]
             if not self.id_field:
                 stale.append(_jsonl_path(dataset, output_dir))
             LOG.warning("[%s] already complete, %d rows, nothing fetched. To harvest "
-                        "again, use --refresh, or delete %s", self.name, total,
+                        "again, use --refresh, or move away %s", self.name, total,
                         " and ".join(str(f.resolve()) for f in stale))
             return total
         LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
@@ -268,11 +340,21 @@ class Source(ABC):
             if cursor == self.initial_cursor():  # the failed items come again
                 ckpt.pop("failed", None)
 
+        # "partial" before the first fetch, so that no stop leaves "complete".
+        report(dataset, output_dir, feeding, expected)
+        try:
+            ckpt, total = self._walk(dataset, output_dir, limit, ckpt, cursor, seen, total)
+            report(dataset, output_dir, feeding, expected, rows=total)
+        finally:
+            sync(*(_jsonl_path(name, output_dir) for name in (dataset, *self.sidecars)),
+                 _ckpt_path(self.name, output_dir), _manifest_path(dataset, output_dir))
+        return total
+
+    def _walk(self, dataset: str, output_dir: Path, limit: int, ckpt: Dict[str, Any],
+              cursor: Cursor, seen: set, total: int) -> Tuple[Dict[str, Any], int]:
+        """Fetch and write pages from *cursor* on."""
         while True:
             rows, next_cursor = self.fetch(cursor)
-            # Before each write, so that no stop leaves a manifest that says
-            # "complete".
-            report_source(dataset, self.name, {**ckpt, "cursor": 0}, output_dir)
 
             # What follows the recorded size may be this page, written by a
             # run that stopped before its checkpoint: cut that copy.
@@ -289,28 +371,26 @@ class Source(ABC):
                             if r.get(self.id_field) not in (None, ""))
             # Record where this page starts before it is written.
             save_checkpoint(self.name, self._for_checkpoint(
-                {**ckpt, "size": dataset_size(dataset, output_dir)}),
+                {**ckpt, "dataset": dataset, "size": dataset_size(dataset, output_dir)}),
                 output_dir)
 
             if fresh:
                 total += append_rows(dataset, fresh, output_dir)
             # Checkpoint the *next* cursor so a restart doesn't re-fetch this page.
             ckpt = {**self._losses(ckpt), "cursor": next_cursor, "total": total,
-                    "size": dataset_size(dataset, output_dir)}
+                    "size": dataset_size(dataset, output_dir), "dataset": dataset,
+                    "added": ckpt.get("added", 0) + len(fresh)}
             save_checkpoint(self.name, self._for_checkpoint(ckpt), output_dir)
             LOG.info("[%s] cursor=%r -> +%d rows (total=%d)",
                      self.name, self._for_log(cursor), len(fresh), total)
 
             if limit and total >= limit:
                 LOG.info("[%s] limit %d reached", self.name, limit)
-                break
+                return ckpt, total
             if next_cursor is None:
                 LOG.info("[%s] reached the end — %d rows", self.name, total)
-                break
+                return ckpt, total
             cursor = next_cursor
-
-        report_source(dataset, self.name, ckpt, output_dir, rows=total)
-        return total
 
     def _check_gap(self, ckpt: Dict[str, Any], dataset: str, total: int,
                    output_dir: Path) -> Dict[str, Any]:
@@ -325,7 +405,7 @@ class Source(ABC):
                      f"{_ckpt_path(self.name, output_dir).resolve()}")
             raise MissingDataError(
                 f"[{self.name}] the dataset lacks data that the checkpoint records: "
-                f"{lost_rows} rows, {lost_bytes} bytes. To start again, delete "
+                f"{lost_rows} rows, {lost_bytes} bytes. To start again, move away "
                 f"{files}. To go on with the gap, pass --accept-gap "
                 "(in Python, set accept_gap = True).")
         LOG.warning("[%s] going on with a gap of %d rows, %d bytes",
@@ -449,6 +529,8 @@ class PaginatedJSONSource(_HttpMixin, Source):
     skip_param: str = "skip"
     limit_param: str = "limit"
     extra_params: Dict[str, Any] = {}
+    #: The API leaves :attr:`results_key` out of its empty last page.
+    missing_key_is_end: bool = False
 
     def map_row(self, record: Dict[str, Any]) -> Optional[Row]:
         """Map one upstream record to a flat row. Return None to drop it."""
@@ -461,9 +543,17 @@ class PaginatedJSONSource(_HttpMixin, Source):
 
     def _offset_page(self, skip: int, params: Dict[str, Any]) -> Tuple[List[Row], bool]:
         """The rows from *skip* on, and whether this is the last page."""
-        records = deep_get(self.get_json(self.base, {
+        data = self.get_json(self.base, {
             **self.extra_params, **params,
-            self.limit_param: self.page_size, self.skip_param: skip}), self.results_key) or []
+            self.limit_param: self.page_size, self.skip_param: skip})
+        # An empty results_key: the reply is the list itself.
+        records = deep_get(data, self.results_key) if self.results_key else data
+        if records is None and self.missing_key_is_end:
+            records = []
+        if not isinstance(records, list):
+            found = sorted(map(str, data)) if isinstance(data, dict) else type(data).__name__
+            raise ReplyError(f"[{self.name}] the reply has no list at {self.results_key!r} "
+                             f"(it has: {found}), so this is not the end of the catalogue")
         rows = [row for row in map(self.map_row, records) if row is not None]
         return rows, len(records) < self.page_size
 
@@ -513,12 +603,18 @@ class PaginatedHTMLSource(_HttpMixin, Source):
 
     Set :attr:`url_template` (a ``str.format`` template taking ``page``) and
     implement :meth:`parse_page`, which receives the ``BeautifulSoup`` and
-    returns this page's rows. Return an empty list to signal the last page.
+    returns this page's rows. A page without rows is the last page.
+
+    A block page also has no rows. Set :attr:`list_selector` to tell them apart.
+    Without it, only a first page without rows raises :class:`ReplyError`.
     """
 
     accept: str = "text/html,application/xhtml+xml"
     url_template: str = ""
     first_page: int = 1
+    #: CSS selector of an element that each page of the catalogue has, the
+    #: empty last page too. A page without rows and without it raises.
+    list_selector: str = ""
 
     def initial_cursor(self) -> int:
         return self.first_page
@@ -533,6 +629,10 @@ class PaginatedHTMLSource(_HttpMixin, Source):
         html = self.get_text(self.url_template.format(page=page))
         soup = BeautifulSoup(html, "html.parser")
         rows = self.parse_page(soup, page)
+        if not rows and (not soup.select_one(self.list_selector) if self.list_selector
+                         else page == self.first_page):
+            raise ReplyError(f"[{self.name}] page {page} has no rows and is not a page "
+                             "of the catalogue: a block page or a changed layout")
         next_cursor = None if not rows else page + 1
         return rows, next_cursor
 
@@ -595,12 +695,14 @@ def run_cli(source_cls: type, argv: Optional[List[str]] = None) -> int:
     source = source_cls(delay=args.delay)
     source.accept_gap = args.accept_gap
     source.configure(args)
-    options = {"limit": args.limit}
-    if args.refresh:
-        # A source with its own run() can read the old dataset first.
-        if "refresh" not in inspect.signature(source.run).parameters:
-            ap.error(f"{source_cls.name} has no --refresh")
-        options["refresh"] = True
-    total = source.run(Path(args.output), **options)
+    output = Path(args.output)
+    if not args.refresh:
+        total = source.run(output, limit=args.limit)
+    elif "refresh" in inspect.signature(source.run).parameters:
+        total = source.run(output, limit=args.limit, refresh=True)
+    else:  # its own run() gets the folder of the refresh as its output folder
+        output.mkdir(parents=True, exist_ok=True)
+        total = source._refresh(
+            output, lambda folder, _: source.run(folder, limit=args.limit), own_run=True)
     LOG.info("[%s] finished with %d rows", source_cls.name, total)
     return 0

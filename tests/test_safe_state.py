@@ -52,6 +52,25 @@ def manifest(folder, name="letters"):
 STEPS = ("replace", "fsync", "mkdir", "unlink", "rmdir")
 
 
+class Cut:
+    """A file whose flush is a step, at which a part of its last write is lost."""
+
+    def __init__(self, fh, step):
+        self.fh, self.flush = fh, step(fh.flush, fh)
+
+    def __getattr__(self, name):
+        return getattr(self.fh, name)
+
+    def __iter__(self):
+        return iter(self.fh)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *args):
+        self.fh.close()
+
+
 def killed_at(number, run, cut=0):
     """Fork, and kill the child before its change *number*. False: it ended.
 
@@ -62,21 +81,21 @@ def killed_at(number, run, cut=0):
     if child == 0:
         count = 0
 
-        def step(real):
+        def step(real, written=None):
             def call(*args, **kwargs):
                 nonlocal count
                 count += 1
                 if count == number:
-                    if real is fsync and cut:
-                        path = Path(os.readlink(f"/proc/self/fd/{args[0]}"))
-                        if path.suffix == ".jsonl":
-                            os.truncate(path, max(0, path.stat().st_size - cut))
+                    if written and cut and written.name.endswith(".jsonl"):
+                        real()
+                        size = os.path.getsize(written.name)
+                        os.truncate(written.name, max(0, size - cut))
                     os.kill(os.getpid(), signal.SIGKILL)
                 return real(*args, **kwargs)
             return call
-        fsync = os.fsync
         for name in STEPS:
             setattr(os, name, step(getattr(os, name)))
+        sys.modules["harvestkit.checkpoint"].open = lambda *a, **kw: Cut(open(*a, **kw), step)
         try:
             run()
         except BaseException:
@@ -204,12 +223,131 @@ def test_only_a_cut_line_is_removed_also_from_a_sidecar(tmp_path, last, kept):
     assert [r["id"] for r in rows(tmp_path, "letters_repeats")] == ["é", *kept]
 
 
-def test_a_damaged_checkpoint_stops_the_run(tmp_path):
+@pytest.mark.parametrize("damaged", ['{"cursor": 1, "tot', "", "[1]"])
+@pytest.mark.parametrize("id_field", ["id", ""])
+def test_a_damaged_checkpoint_is_set_aside_and_no_row_is_lost(tmp_path, caplog, id_field,
+                                                              damaged):
+    make(id_field=id_field).run(tmp_path, limit=2)
+    first = (tmp_path / "letters.jsonl").read_bytes()
+    (tmp_path / "letters_checkpoint.json").write_text(damaged)
+    assert make(id_field=id_field).run(tmp_path) == 5
+    assert (ids(tmp_path), manifest(tmp_path)["state"]) == ("abcde", "complete")
+    assert (tmp_path / "letters_checkpoint.json.damaged-1").read_text() == damaged
+    assert "letters_checkpoint.json.damaged-1" in caplog.text
+    kept = tmp_path / "letters.jsonl.kept-1"
+    assert kept.exists() == (not id_field)
+    if not id_field:
+        assert kept.read_bytes() == first
+
+
+def test_a_damaged_manifest_is_set_aside(tmp_path):
     make().run(tmp_path, limit=2)
-    (tmp_path / "letters_checkpoint.json").write_text('{"cursor": 1, "tot')
-    with pytest.raises(engine.MissingDataError, match="letters_checkpoint.json is damaged"):
-        make().run(tmp_path)
-    assert ids(tmp_path) == "ab"
+    (tmp_path / "letters_manifest.json").write_text("{")
+    make().run(tmp_path)
+    assert (ids(tmp_path), manifest(tmp_path)["state"]) == ("abcde", "complete")
+    assert (tmp_path / "letters_manifest.json.damaged-1").read_text() == "{"
+
+
+def old_shared(folder):
+    """A shared dataset of 0.1.5a1: "more" stopped at cursor 1, no manifest."""
+    (folder / "letters.jsonl").write_text(
+        '{"id": "a"}\n{"id": "b"}\n{"id": "m0"}\n', encoding="utf-8")
+    (folder / "letters_checkpoint.json").write_text('{"cursor": null, "total": 3}')
+    (folder / "more_checkpoint.json").write_text('{"cursor": 1, "total": 3}')
+
+
+def test_an_old_shared_dataset_is_not_complete_for_a_stopped_source(tmp_path, monkeypatch):
+    monkeypatch.setattr(engine, "_REGISTRY", {})
+    register(Letters)
+    register(More)
+    old_shared(tmp_path)
+    make().run(tmp_path)
+    assert manifest(tmp_path)["state"] == "partial"
+    assert manifest(tmp_path)["sources"]["more"] == {"state": "partial", "reason": "stopped"}
+
+
+def test_a_refresh_keeps_the_rows_of_a_source_that_is_not_imported(tmp_path, monkeypatch,
+                                                                   caplog):
+    monkeypatch.setattr(engine, "_REGISTRY", {})
+    old_shared(tmp_path)
+    make(edition=2).run(tmp_path, refresh=True)
+    assert [r["id"] for r in rows(tmp_path)] == [*"abcde", "m0"]
+    assert manifest(tmp_path)["kept_rows"] == 1
+    assert "of no known source" in caplog.text
+
+
+def test_a_source_that_fails_on_its_first_page_is_partial(tmp_path):
+    class Broken(Letters):
+        name = "broken"
+        dataset_name = "letters"
+
+        def fetch(self, cursor):
+            raise OSError("no answer")
+
+    make().run(tmp_path)
+    with pytest.raises(OSError):
+        Broken().run(tmp_path)
+    assert manifest(tmp_path)["state"] == "partial"
+    assert manifest(tmp_path)["sources"]["broken"] == {"state": "partial", "reason": "stopped"}
+
+
+class Queries(Letters):
+    """One checkpoint for each query, as a client with its own run()."""
+
+    name = "queries"
+    dataset_name = "queries"
+    queries = ("one", "two")
+    stop_after = None
+
+    def sources_of_dataset(self):
+        return [f"queries.{query}" for query in Queries.queries]
+
+    def run(self, output_dir=None, *, limit=0):
+        total = 0
+        try:
+            for query in self.queries[:self.stop_after]:
+                self.name = f"queries.{query}"
+                total = super().run(output_dir, limit=limit)
+        finally:
+            self.__dict__.pop("name", None)
+        return total
+
+
+def test_a_query_that_did_not_run_shows_in_the_manifest(tmp_path):
+    source = Queries()
+    source.stop_after = 1
+    source.run(tmp_path)
+    assert manifest(tmp_path, "queries")["sources"] == {
+        "queries.one": {"state": "complete"},
+        "queries.two": {"state": "partial", "reason": "not started"}}
+
+
+def test_a_source_with_its_own_run_can_refresh(tmp_path):
+    run_cli(Queries, ["--output", str(tmp_path)])
+    run_cli(type("Queries", (Queries,), {"edition": 2}), ["--output", str(tmp_path), "--refresh"])
+    assert {r["edition"] for r in rows(tmp_path, "queries")} == {2}
+    assert manifest(tmp_path, "queries")["state"] == "complete"
+
+
+def test_a_refresh_completes_when_a_removed_source_has_its_checkpoint_renamed(tmp_path):
+    make().run(tmp_path)
+    More().run(tmp_path)
+    make(edition=2).run(tmp_path, refresh=True)
+    assert {r["edition"] for r in rows(tmp_path)} == {1}
+    (tmp_path / "more_checkpoint.json").rename(tmp_path / "more_checkpoint.json.removed")
+    make(edition=2).run(tmp_path, refresh=True)
+    assert [(r["id"], r["edition"]) for r in rows(tmp_path)] == [
+        *((i, 2) for i in "abcde"), ("x", 1)]
+    assert manifest(tmp_path)["state"] == "complete"
+
+
+def test_a_run_does_not_sync_for_each_page(tmp_path, monkeypatch):
+    synced = []
+    monkeypatch.setattr(os, "fsync", lambda fd: synced.append(
+        Path(os.readlink(f"/proc/self/fd/{fd}")).name))
+    make().run(tmp_path)
+    assert sorted(synced) == ["letters.jsonl", "letters_checkpoint.json",
+                              "letters_manifest.json"]
 
 
 # --- the manifest ---------------------------------------------------------------
@@ -374,17 +512,17 @@ def test_the_files_beside_the_dataset_are_collected_again(tmp_path):
     assert source._output_dir == tmp_path
 
 
-def test_refresh_on_the_command_line(tmp_path, capsys):
+def test_refresh_on_the_command_line(tmp_path):
     run_cli(Letters, ["--output", str(tmp_path)])
     run_cli(type("Letters", (Letters,), {"edition": 2}), ["--output", str(tmp_path), "--refresh"])
     assert {r["edition"] for r in rows(tmp_path)} == {2}
 
     class OwnRun(Letters):
         def run(self, output_dir=None, *, limit=0):
-            raise AssertionError("it would read the old dataset")
-    with pytest.raises(SystemExit):
+            return 0  # it writes on its own, with no checkpoint
+    with pytest.raises(SystemExit, match="--refresh cannot tell that it is complete"):
         run_cli(OwnRun, ["--output", str(tmp_path), "--refresh"])
-    assert "letters has no --refresh" in capsys.readouterr().err
+    assert {r["edition"] for r in rows(tmp_path)} == {2}
 
 
 # --- publish --------------------------------------------------------------------
@@ -404,23 +542,93 @@ def no_publisher_packages(monkeypatch):
 
 
 @pytest.mark.parametrize("with_manifest", [True, False])
-def test_publish_refuses_a_partial_dataset(tmp_path, with_manifest):
+def test_publish_warns_and_refuses_only_when_asked(tmp_path, caplog, with_manifest):
     make().run(tmp_path, limit=2)
     if not with_manifest:  # as 0.1.5a1 leaves it
         (tmp_path / "letters_manifest.json").unlink()
-    with pytest.raises(ValueError, match=r"letters is partial: letters: stopped.*allow_partial=True"):
-        publish("letters", license="cc0-1.0", output_dir=tmp_path)
     with pytest.raises(Accepted):
-        publish("letters", license="cc0-1.0", output_dir=tmp_path, allow_partial=True)
+        publish("letters", license="cc0-1.0", output_dir=tmp_path)
+    assert "letters is partial: letters: stopped" in caplog.text
+    with pytest.raises(ValueError, match=r"letters is partial: letters: stopped"):
+        publish("letters", license="cc0-1.0", output_dir=tmp_path, require_complete=True)
     make().run(tmp_path)
     with pytest.raises(Accepted):
-        publish("letters", license="cc0-1.0", output_dir=tmp_path)
+        publish("letters", license="cc0-1.0", output_dir=tmp_path, require_complete=True)
 
 
 def test_publish_names_the_failed_items(tmp_path):
     Failing().run(tmp_path)
     with pytest.raises(ValueError, match=r"failed items, 30 failed \(https://x.test/0/0"):
-        publish("letters", dry_run=True, output_dir=tmp_path)
+        publish("letters", dry_run=True, output_dir=tmp_path, require_complete=True)
+
+
+def test_the_card_gives_the_state_of_the_dataset():
+    module = sys.modules["harvestkit.publish"]
+    card = module._make_dataset_card("letters", "o/r", "media-metadata", 2, {"id": "a"},
+                                     license="cc0-1.0", partial="letters: stopped")
+    assert "**State**: partial, the harvest did not collect all. letters: stopped" in card
+    assert "**State**: complete" in module._card_with_state(card, "")
+    assert module._card_with_state("Text\n", "") == "Text\n"
+    assert module._card_with_state("Text\n", "a: stopped").count("**State**: partial") == 1
+
+
+# --- a reply that is not the end ------------------------------------------------
+
+class Api(engine.PaginatedJSONSource):
+    name = "api"
+    default_delay = 0.0
+
+
+@pytest.mark.parametrize("body", [{"error": "quota"}, {"results": None},
+                                  {"results": "error"}, []])
+def test_a_reply_without_the_list_is_not_the_end(tmp_path, body):
+    source = Api()
+    source.get_json = lambda url, params=None: body
+    with pytest.raises(engine.ReplyError, match="not the end"):
+        source.run(tmp_path)
+    assert manifest(tmp_path, "api")["state"] == "partial"
+
+
+def test_an_empty_list_is_the_end_and_so_is_a_missing_key_when_the_source_says(tmp_path):
+    for number, (body, says) in enumerate([({"results": []}, False), ({}, True)]):
+        source = Api()
+        source.missing_key_is_end = says
+        source.get_json = lambda url, params=None: body
+        source.run(tmp_path / str(number))
+        assert manifest(tmp_path / str(number), "api")["state"] == "complete"
+
+
+class Html(engine.PaginatedHTMLSource):
+    name = "html"
+    default_delay = 0.0
+    url_template = "https://x.test/{page}"
+
+    def parse_page(self, soup, page):
+        return [{"t": li.text} for li in soup.select("ul.list li")]
+
+
+@pytest.mark.parametrize("selector, pages", [
+    ("", ["<p>blocked</p>"]),
+    ("ul.list", ["<ul class=list><li>a</li></ul>", "<p>blocked</p>"])])
+def test_a_block_page_is_not_the_end(tmp_path, monkeypatch, selector, pages):
+    class Soup:
+        """What Html and the engine ask of BeautifulSoup."""
+
+        def __init__(self, html, parser):
+            self.html = html
+
+        def select(self, css):
+            return [types.SimpleNamespace(text=t) for t in re.findall("<li>(.*?)</li>", self.html)]
+
+        def select_one(self, css):
+            return "<ul class=list>" in self.html or None
+
+    monkeypatch.setitem(sys.modules, "bs4", types.SimpleNamespace(BeautifulSoup=Soup))
+    source = Html()
+    source.list_selector = selector
+    source.get_text = lambda url, params=None: pages[int(url[-1]) - 1]
+    with pytest.raises(engine.ReplyError):
+        source.run(tmp_path)
 
 
 # --- the documentation ------------------------------------------------------------

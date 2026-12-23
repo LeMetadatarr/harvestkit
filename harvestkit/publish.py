@@ -21,7 +21,7 @@ Options:
     --private            Create/keep the dataset private (default: private)
     --public             Make the dataset public
     --token TOKEN        HF token (default: reads HF_TOKEN env or huggingface-cli login)
-    --allow-partial      Push a dataset that is not complete
+    --require-complete   Refuse a dataset that is not complete
     --dry-run            Parse + validate but don't push
 
 Requirements:
@@ -278,13 +278,34 @@ def _check_card(card: str, license: str, license_name: Optional[str],
         )
 
 
+_STATE_BLOCK = re.compile(r"<!-- state -->.*?<!-- /state -->\n?", re.S)
+
+
+def _state_block(partial: str) -> str:
+    """The lines of a card that give the state of the dataset."""
+    text = (f"**State**: partial, the harvest did not collect all. {partial}" if partial
+            else "**State**: complete")
+    return f"<!-- state -->\n{text}\n<!-- /state -->\n"
+
+
+def _card_with_state(card: str, partial: str) -> str:
+    """An existing *card* with the state. A card that never had one gets it only
+    for a partial dataset."""
+    if _STATE_BLOCK.search(card):
+        return _STATE_BLOCK.sub(lambda _: _state_block(partial), card, count=1)
+    if not partial:
+        return card
+    return f"{card.rstrip()}\n\n{_state_block(partial)}"
+
+
 def _make_dataset_card(name: str, repo_id: str, collection: str, n_rows: int,
                        sample: Dict[str, Any], *, license: str,
                        license_name: Optional[str] = None,
                        license_link: Optional[str] = None,
                        source_name: Optional[str] = None,
                        source_url: Optional[str] = None,
-                       attribution: Optional[str] = None) -> str:
+                       attribution: Optional[str] = None,
+                       partial: str = "") -> str:
     fields = "\n".join(f"- `{k}`" for k in sample.keys())
     collection_url = f"https://huggingface.co/collections/LeData/{collection}"
 
@@ -311,7 +332,7 @@ scraper `{name}`.
 Part of the [{collection}]({collection_url}) collection.
 
 **Rows**: {n_rows:,}
-
+{_state_block(partial) if partial else ""}
 ## Fields
 
 {fields}
@@ -339,7 +360,7 @@ def publish(
     private: bool = True,
     token: Optional[str] = None,
     dry_run: bool = False,
-    allow_partial: bool = False,
+    require_complete: bool = False,
 ) -> str:
     """Publish {output_dir}/{name}.jsonl to HuggingFace.
 
@@ -354,8 +375,8 @@ def publish(
 
     The card is uploaded before the data, so no data is up without a licence.
 
-    A dataset whose manifest says ``partial`` raises ``ValueError`` before any
-    upload, unless ``allow_partial`` is set.
+    A partial dataset is pushed with a warning, and the card says so. With
+    ``require_complete`` it raises ``ValueError`` before any upload.
     """
     if license or not dry_run:
         _check_license(license, license_name, license_link)
@@ -369,11 +390,11 @@ def publish(
     if not jsonl_path.exists():
         raise FileNotFoundError(f"No JSONL file found at {jsonl_path}")
     reason = why_partial(name, output_dir)
-    if reason and not allow_partial:
-        raise ValueError(
-            f"the dataset {name} is partial: {reason}. Complete the harvest, or push "
-            "the part with allow_partial=True (command line: --allow-partial)."
-        )
+    if reason and require_complete:
+        raise ValueError(f"the dataset {name} is partial: {reason}. Complete the harvest.")
+    if reason:
+        LOG.warning("the dataset %s is partial: %s", name, reason)
+    partial = why_partial(name, output_dir, ids=False)  # no item ids in the card
 
     n_rows = count_rows(name, output_dir)
     print(f"Loading {n_rows:,} rows from {jsonl_path} …", flush=True)
@@ -410,9 +431,9 @@ def publish(
                            token=token):
         old = Path(_hf_hub.hf_hub_download(
             resolved_repo_id, "README.md", repo_type="dataset", token=token))
-        card_content = _relicense_card(
+        card_content = _card_with_state(_relicense_card(
             old.read_text(encoding="utf-8"),
-            _license_yaml(license, license_name, license_link))
+            _license_yaml(license, license_name, license_link)), partial)
         if source_name or source_url or attribution:
             LOG.warning("%s already has a card, so source_name, source_url and "
                         "attribution are not written; edit the card to change them",
@@ -422,6 +443,7 @@ def publish(
             name, resolved_repo_id, collection, n_rows, sample[0],
             license=license, license_name=license_name, license_link=license_link,
             source_name=source_name, source_url=source_url, attribution=attribution,
+            partial=partial,
         )
 
     _check_card(card_content, license, license_name, license_link)
@@ -471,8 +493,8 @@ def main() -> None:
     ap.add_argument("--private", dest="private", action="store_true", default=True)
     ap.add_argument("--public", dest="private", action="store_false")
     ap.add_argument("--token", default=os.environ.get("HF_TOKEN"))
-    ap.add_argument("--allow-partial", action="store_true",
-                    help="push a dataset that is not complete")
+    ap.add_argument("--require-complete", action="store_true",
+                    help="refuse a dataset that is not complete")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
@@ -491,7 +513,7 @@ def main() -> None:
         private=args.private,
         token=args.token,
         dry_run=args.dry_run,
-        allow_partial=args.allow_partial,
+        require_complete=args.require_complete,
     )
 
 
