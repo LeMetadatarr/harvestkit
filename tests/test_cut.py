@@ -54,11 +54,45 @@ def test_a_cut_harvest_is_partial_and_does_not_continue(tmp_path):
     assert (ids(tmp_path), manifest(tmp_path)["sources"]) == ("ab", {"letters": CUT})
 
 
-def test_publish_names_the_cut(tmp_path):
+def test_publish_names_the_cut_and_what_to_do(tmp_path):
     make().run(tmp_path)
 
-    with pytest.raises(ValueError, match=r"letters is partial: letters: cut \(vowels\)\. "):
+    with pytest.raises(ValueError) as error:
         publish("letters", dry_run=True, output_dir=tmp_path, require_complete=True)
+
+    assert str(error.value) == (
+        "the dataset letters is partial: letters: cut (vowels). The site gives no more "
+        "than this, so another run cannot complete it. Harvest a narrower selection or "
+        "use another source, or publish it as partial: leave out --require-complete "
+        "(require_complete=False).")
+
+
+def test_publish_of_a_cut_and_a_failed_item_says_complete_the_harvest(tmp_path):
+    make(failing=True).run(tmp_path)
+
+    with pytest.raises(ValueError, match=r"failed items, 1 failed \(x\), cut \(vowels\)\. "
+                                         r"Complete the harvest\.$"):
+        publish("letters", dry_run=True, output_dir=tmp_path, require_complete=True)
+
+
+def test_a_run_after_a_cut_harvest_says_that_it_is_cut(tmp_path, caplog):
+    make().run(tmp_path)
+    caplog.clear()
+
+    make().run(tmp_path)
+
+    assert ("[letters] the site cut vowels short: 2 rows, nothing fetched. --refresh "
+            "asks again and replaces the dataset") in caplog.text
+    assert "already complete" not in caplog.text
+
+
+def test_a_run_after_a_cut_with_a_failed_item_logs_as_before(tmp_path, caplog):
+    make(failing=True).run(tmp_path)
+    caplog.clear()
+
+    make().run(tmp_path)
+
+    assert "[letters] already complete, 2 rows, nothing fetched" in caplog.text
 
 
 @pytest.mark.parametrize("row_options", [(), None])
