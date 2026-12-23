@@ -647,3 +647,46 @@ def test_the_example_of_the_documentation_runs(tmp_path, monkeypatch, capsys):
     monkeypatch.setattr(engine, "_REGISTRY", {})
     exec(compile(example, "squares.py", "exec"), {"__name__": "squares"})
     assert capsys.readouterr().out == output
+
+
+def test_rows_without_an_id_do_not_grow_with_each_refresh(tmp_path):
+    def source(edition, removed):
+        class Some(Source):
+            name = "letters"
+            id_field = "id"
+            default_delay = 0.0
+
+            def fetch(self, cursor):
+                rows = [{"id": "a", "v": edition}, {"id": "", "v": edition, "n": "No Id"}]
+                if not removed:
+                    rows += [{"id": "b"}, {"id": None, "n": "Gone"}]
+                return rows, None
+
+        return Some()
+
+    source(1, False).run(tmp_path)
+    # a folder of an older version: no checkpoint accounts for all rows
+    path = tmp_path / "letters_checkpoint.json"
+    ckpt = json.loads(path.read_text(encoding="utf-8"))
+    del ckpt["added"]
+    path.write_text(json.dumps(ckpt), encoding="utf-8")
+    first = (tmp_path / "letters.jsonl").read_bytes()
+    for edition in (2, 3):
+        source(edition, True).run(tmp_path, refresh=True)
+        assert sorted((r["id"] or "", r.get("v", 0)) for r in rows(tmp_path)) == [
+            ("", edition), ("a", edition), ("b", 0)]
+        assert manifest(tmp_path)["rows"] == 3
+        assert manifest(tmp_path)["kept_rows"] == 1
+    assert [p.name for p in tmp_path.glob("*.kept-*")] == ["letters.jsonl.kept-1"]
+    assert (tmp_path / "letters.jsonl.kept-1").read_bytes() == first
+
+
+def test_fewer_rows_than_the_manifest_is_partial(tmp_path, caplog):
+    make().run(tmp_path)
+    path = tmp_path / "letters.jsonl"
+    path.write_bytes(path.read_bytes().split(b"\n", 1)[1])
+    with pytest.raises(ValueError, match="4 of 5 rows"):
+        publish("letters", output_dir=tmp_path, dry_run=True, require_complete=True)
+    with pytest.raises(Accepted):
+        publish("letters", output_dir=tmp_path, dry_run=True)
+    assert "4 of 5 rows" in caplog.text
