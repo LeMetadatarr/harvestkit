@@ -1,0 +1,435 @@
+"""The test kit, against one good client and one bad client for each break."""
+from __future__ import annotations
+
+import logging
+import socket
+import urllib.request
+from types import SimpleNamespace
+
+import pytest
+import requests
+
+from harvestkit import Source
+from harvestkit.testkit import (
+    CASES,
+    FakeSite,
+    RealNetworkRefused,
+    check_empty,
+    check_export,
+    check_failures,
+    check_no_secret,
+)
+
+LOG = logging.getLogger("showclient")
+SECRET = "dummy-key-5f3a9c"
+SHOW = {"id": 1, "name": "Severance"}
+
+
+class ShowError(Exception):
+    pass
+
+
+class NotFound(ShowError):
+    pass
+
+
+class Unavailable(ShowError):
+    def __init__(self, message, status=None, retry_after=None):
+        super().__init__(message)
+        self.status, self.retry_after = status, retry_after
+
+
+class AccessDenied(ShowError):
+    pass
+
+
+class UnreadableReply(ShowError):
+    pass
+
+
+errors = SimpleNamespace(NotFound=NotFound, Unavailable=Unavailable,
+                         AccessDenied=AccessDenied, UnreadableReply=UnreadableReply)
+
+
+class Client:
+    def __init__(self, session=None, timeout=0.2, key=SECRET):
+        self.session = session or requests.Session()
+        self.timeout, self.key = timeout, key
+
+    def _send(self, path, what):
+        try:
+            return self.session.get(f"https://api.example.com{path}",
+                                    headers={"X-Key": self.key}, timeout=self.timeout)
+        except requests.RequestException as exc:
+            raise Unavailable(f"{what}: no reply") from exc
+
+    def _json(self, path, what):
+        reply = self._send(path, what)
+        status, blocked = reply.status_code, "Just a moment" in reply.text
+        if status == 404:
+            raise NotFound(what)
+        if status in (401, 403) and not blocked:
+            raise AccessDenied(what)
+        if blocked or status == 429 or status >= 500:
+            wait = reply.headers.get("Retry-After")
+            raise Unavailable(what, status, float(wait) if wait else None)
+        try:
+            return reply.json()
+        except ValueError as exc:
+            raise UnreadableReply(what) from exc
+
+    def get_show(self, number):
+        show = self._json(f"/shows/{number}", f"get_show {number}")
+        if not isinstance(show, dict) or "name" not in show:
+            raise UnreadableReply(f"get_show {number}")
+        return SimpleNamespace(**show)
+
+    def search_shows(self, text):
+        hits = self._json("/search", f"search_shows {text}")
+        if not isinstance(hits, list) or not all(isinstance(h, dict) for h in hits):
+            raise UnreadableReply(f"search_shows {text}")
+        return [SimpleNamespace(**hit) for hit in hits]
+
+
+@pytest.fixture
+def site():
+    with FakeSite() as fake:
+        fake.reply("/shows/1", SHOW)
+        fake.reply("/search", [SHOW])
+        yield fake
+
+
+def breaks(call, site, **kwargs):
+    with pytest.raises(AssertionError) as caught:
+        check_failures(call, errors, site, **kwargs)
+    return str(caught.value).split("\n")[1:]
+
+
+def test_good_client_passes_every_check(site):
+    client = Client(site.session())
+    assert client.get_show(1).name == "Severance"
+    check_failures(lambda: client.get_show(1), errors, site)
+    check_failures(lambda: client.search_shows("sev"), errors, site, skip=("404",))
+    check_no_secret(lambda: client.get_show(1), SECRET, site)
+    site.reply("/search", [])
+    check_empty(lambda: client.search_shows("nothing"), site)
+
+
+def test_an_iterator_is_exhausted(site):
+    def iterate():
+        yield Client(site.session()).get_show(1)
+
+    check_failures(iterate, errors, site)
+
+
+class Empty500(Client):
+    def search_shows(self, text):
+        try:
+            return super().search_shows(text)
+        except Unavailable as exc:
+            if exc.status == 500:
+                return []
+            raise
+
+
+def test_empty_result_on_a_server_error(site):
+    client = Empty500(site.session())
+    assert breaks(lambda: client.search_shows("x"), site, skip=("404",)) == [
+        "R1 [500]: returned [] instead of raising Unavailable"]
+
+
+class WrongClass(Client):
+    def get_show(self, number):
+        try:
+            return super().get_show(number)
+        except Unavailable as exc:
+            if exc.status == 503:
+                raise UnreadableReply("get_show") from exc
+            raise
+
+
+def test_wrong_class(site):
+    client = WrongClass(site.session())
+    assert breaks(lambda: client.get_show(1), site) == [
+        "E1 [503]: raised UnreadableReply instead of Unavailable"]
+
+
+class NoCause(Client):
+    def _send(self, path, what):
+        try:
+            return super()._send(path, what)
+        except Unavailable:
+            raise Unavailable(what) from None
+
+
+def test_no_cause(site):
+    client = NoCause(site.session())
+    assert breaks(lambda: client.get_show(1), site) == [
+        "E1 [refused]: Unavailable has no __cause__",
+        "E1 [time limit]: Unavailable has no __cause__",
+        "E1 [cut body]: Unavailable has no __cause__"]
+
+
+class HiddenHTTPError(Client):
+    def _send(self, path, what):
+        reply = super()._send(path, what)
+        try:
+            reply.raise_for_status()
+        except requests.HTTPError:
+            if reply.status_code == 500:
+                raise Unavailable(what, 500) from None
+        return reply
+
+
+def test_no_cause_for_an_http_error(site):
+    client = HiddenHTTPError(site.session())
+    assert breaks(lambda: client.get_show(1), site, cases=["500"]) == [
+        "E1 [500]: Unavailable has no __cause__"]
+
+
+class NoRetryAfter(Client):
+    def get_show(self, number):
+        try:
+            return super().get_show(number)
+        except Unavailable as exc:
+            exc.retry_after = None
+            raise
+
+
+def test_ignores_retry_after(site):
+    client = NoRetryAfter(site.session())
+    assert breaks(lambda: client.get_show(1), site) == [
+        "E4 [429]: retry_after is None, not 30.0"]
+
+
+def test_no_status_attribute(site):
+    class Bare(ShowError):
+        pass
+
+    def call():
+        raise Bare("get_show 1")
+
+    with pytest.raises(AssertionError) as caught:
+        check_failures(call, SimpleNamespace(Unavailable=Bare), site, cases=["500"])
+    assert "E4 [500]: Unavailable has no status" in str(caught.value)
+    assert "E4 [500]: Unavailable has no retry_after" in str(caught.value)
+
+
+def test_no_time_limit(site):
+    client = Client(site.session(), timeout=None)
+    found = breaks(lambda: client.get_show(1), site, cases=["time limit"])
+    assert found[0].startswith("R1 [time limit]: returned namespace(")
+    assert found[1].startswith("Q1 [time limit]: took 1.")
+
+
+class CutBody(Client):
+    def _send(self, path, what):
+        with self.session.get(f"https://api.example.com{path}", stream=True,
+                              timeout=self.timeout) as reply:
+            data = b""
+            try:
+                for chunk in reply.iter_content(1):
+                    data += chunk
+            except requests.exceptions.ChunkedEncodingError:
+                pass
+            reply._content = data
+            return reply
+
+
+def test_accepts_a_cut_body(site):
+    client = CutBody(site.session())
+    found = breaks(lambda: client.get_show(1), site, cases=["cut body"])
+    assert len(found) == 1
+    assert found[0].startswith("R1 [cut body]: returned namespace(")
+
+
+class NoneForLayout(Client):
+    def get_show(self, number):
+        reply = self._send(f"/shows/{number}", "get_show")
+        if "Welcome" in reply.text:
+            return None
+        return super().get_show(number)
+
+
+def test_none_for_an_unknown_layout(site):
+    client = NoneForLayout(site.session())
+    assert breaks(lambda: client.get_show(1), site) == [
+        "R1 [other layout]: returned None instead of raising UnreadableReply"]
+
+
+class KeyInMessage(Client):
+    def _json(self, path, what):
+        return super()._json(path, f"{what} with key {self.key}")
+
+
+class KeyInCause(Client):
+    def _send(self, path, what):
+        try:
+            return super()._send(path, what)
+        except Unavailable as exc:
+            raise Unavailable(what) from ValueError(f"key={self.key}: {exc}")
+
+
+class KeyInLog(Client):
+    def _send(self, path, what):
+        LOG.debug("%s with key %s", what, self.key)
+        return super()._send(path, what)
+
+
+@pytest.mark.parametrize("bad, expected", [
+    (KeyInMessage, "E3 [500]: the secret is in the exception"),
+    (KeyInCause, "E3 [refused]: the secret is in the exception"),
+    (KeyInLog, "Q5 [500]: the secret is in the log"),
+])
+def test_secret_leaks(site, bad, expected):
+    client = bad(site.session())
+    with pytest.raises(AssertionError) as caught:
+        check_no_secret(lambda: client.get_show(1), SECRET, site)
+    assert expected in str(caught.value).split("\n")
+
+
+def test_secret_in_a_file_or_in_captured_text(site, tmp_path):
+    cache = tmp_path / "cache.json"
+    cache.write_text(f'{{"key": "{SECRET}"}}')
+    client = Client(site.session())
+    with pytest.raises(AssertionError) as caught:
+        check_no_secret(lambda: client.get_show(1), SECRET, site,
+                        caplog_text=f"key {SECRET}",
+                        files=(cache, tmp_path / "absent"))
+    assert str(caught.value).split("\n")[1:] == [
+        "Q5: the secret is in caplog_text",
+        f"Q5: the secret is in the file {cache}"]
+
+
+@pytest.mark.parametrize("call, expected", [
+    (lambda: None, "R2 [empty]: returned None instead of an empty list"),
+    (lambda: [SHOW], "R2 [empty]: returned [{'id': 1, 'name': 'Severance'}]"),
+    (lambda: {}["hits"], "R1 [empty]: raised KeyError for an empty result"),
+])
+def test_bad_empty_results(site, call, expected):
+    with pytest.raises(AssertionError) as caught:
+        check_empty(call, site)
+    assert expected in str(caught.value)
+
+
+def test_requests_and_replies(site):
+    site.reply(r"/shows/\d+", "<p>any</p>", status=201, headers={"X-A": "b"})
+    session = site.session()
+    site.fail("503", after=1)
+    first = session.get("https://one.example/shows/7?q=1")
+    second = session.get("http://two.example/shows/7")
+    site.ok()
+    assert (first.status_code, first.text, first.headers["X-A"]) == (201, "<p>any</p>", "b")
+    assert first.url == "https://one.example/shows/7?q=1"
+    assert second.status_code == 503
+    assert [(r.method, r.url) for r in site.requests] == [
+        ("GET", "https://one.example/shows/7?q=1"), ("GET", "http://two.example/shows/7")]
+
+
+def test_an_unknown_case_is_an_error(site):
+    with pytest.raises(KeyError):
+        site.fail("502")
+    with pytest.raises(KeyError):
+        check_failures(lambda: None, errors, site, skip=("40",))
+    assert len(CASES) == 13
+
+
+def test_everywhere_takes_over_sessions_and_refuses_the_network(site):
+    send, connect = requests.Session.send, socket.socket.connect
+    with site.everywhere():
+        client = Client()
+        assert client.get_show(1).name == "Severance"
+        check_failures(lambda: client.get_show(1), errors, site)
+        with pytest.raises(RealNetworkRefused):
+            urllib.request.urlopen("http://api.example.com/", timeout=1)
+        with pytest.raises(RealNetworkRefused), socket.socket() as sock:
+            sock.connect(("192.0.2.1", 80))
+    assert (requests.Session.send, socket.socket.connect) == (send, connect)
+
+
+ROWS = [{"id": str(n)} for n in range(6)]
+
+
+class Pages(Source):
+    name = "pages"
+    id_field = "id"
+    default_delay = 0.0
+
+    def fetch(self, cursor):
+        return ROWS[cursor:cursor + 2], cursor + 2 if cursor < 4 else None
+
+
+class PagesWithoutId(Pages):
+    id_field = ""
+
+
+@pytest.mark.parametrize("source", [Pages, PagesWithoutId])
+def test_the_engine_survives_every_stop(tmp_path, source):
+    check_export(source, tmp_path, ROWS)
+    # three pages: two sides of 3 appends and of 6 checkpoint saves
+    assert len(list(tmp_path.iterdir())) == 1 + 2 * (3 + 6)
+
+
+def test_a_source_with_its_own_resume_state_loses_rows(tmp_path):
+    class OwnState(Pages):
+        def fetch(self, cursor):
+            done = self._output_dir / "done"
+            start = int(done.read_text()) if done.exists() else 0
+            done.write_text(str(start + 2))
+            return ROWS[start:start + 2], start + 2 if start < 4 else None
+
+    with pytest.raises(AssertionError) as caught:
+        check_export(OwnState, tmp_path, ROWS)
+    assert ("X2 [stop before append_rows 1]: 2 rows lost, 0 rows twice or unexpected"
+            in str(caught.value).split("\n"))
+
+
+class SecretCursor(Pages):
+    """A URL cursor with a key that the checkpoint leaves out."""
+
+    secret_params = ("ticket",)
+
+    def initial_cursor(self):
+        return f"https://api.example.com/p?at=0&ticket={SECRET}"
+
+    def fetch(self, cursor):
+        assert f"ticket={SECRET}" in cursor
+        at = int(cursor.split("at=")[1].split("&")[0])
+        following = f"https://api.example.com/p?at={at + 2}&ticket={SECRET}"
+        return ROWS[at:at + 2], following if at < 4 else None
+
+    def restore_cursor(self, cursor, omitted):
+        return f"{cursor}&ticket={SECRET}"
+
+
+def test_an_export_with_a_secret_cursor_survives_every_stop(tmp_path):
+    check_export(SecretCursor, tmp_path, ROWS)
+    assert not [p for p in tmp_path.rglob("*.json") if SECRET in p.read_text()]
+
+
+def test_a_source_that_cannot_restore_its_cursor(tmp_path):
+    class Lost(SecretCursor):
+        restore_cursor = Source.restore_cursor
+
+    with pytest.raises(AssertionError) as caught:
+        check_export(Lost, tmp_path, ROWS)
+    assert ("X2 [stop after save_checkpoint 2]: the next run raised "
+            "MissingParameterError: ") in str(caught.value)
+
+
+@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
+    "private_url: the checkpoint keeps only the host of a URL cursor, so the "
+    "position is lost and a stopped export cannot continue"))
+def test_an_export_with_a_private_url_cursor_survives_every_stop(tmp_path):
+    class Private(Pages):
+        private_url = True
+
+        def initial_cursor(self):
+            return f"https://api.example.com/{SECRET}/0"
+
+        def fetch(self, cursor):
+            at = int(cursor.rsplit("/", 1)[1])
+            following = f"https://api.example.com/{SECRET}/{at + 2}"
+            return ROWS[at:at + 2], following if at < 4 else None
+
+    check_export(Private, tmp_path, ROWS)
