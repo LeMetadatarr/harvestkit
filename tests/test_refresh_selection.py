@@ -105,3 +105,21 @@ def test_a_complete_harvest_says_what_a_refresh_replaces(tmp_path, caplog):
 
     assert "--refresh collects all again and replaces the dataset" in caplog.text
     assert "--output" in caplog.text
+
+
+def manifest(folder):
+    return json.loads((folder / "range_manifest.json").read_text())
+
+
+def test_the_manifest_names_the_kept_files_and_the_warning_their_size(tmp_path, caplog):
+    cli(Range, tmp_path)
+    size = (tmp_path / "range.jsonl").stat().st_size
+    cli(Range, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1"]
+    assert f"range.jsonl.kept-1 ({size} bytes)" in caplog.text
+
+    # a later run and a later refresh that loses nothing name it still
+    cli(Range, tmp_path, "--start", "5", "--end", "8")
+    cli(Range, tmp_path, "--refresh", "--start", "5", "--end", "8")
+    assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1"]
