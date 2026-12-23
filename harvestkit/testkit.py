@@ -51,7 +51,7 @@ _JSON = {"Content-Type": "application/json"}
 CASES: dict[str, Case] = {
     "refused": Case("Unavailable"),
     "time limit": Case("Unavailable"),
-    "429": Case("Unavailable", 429, "Too Many Requests", {"Retry-After": "30"}),
+    "429": Case("Unavailable", 429, "Too Many Requests", {"Retry-After": "120"}),
     "500": Case("Unavailable", 500, "Internal Server Error"),
     "503": Case("Unavailable", 503, "Service Unavailable"),
     "block 200": Case("Unavailable", 200, _BLOCK, _BLOCK_HEADERS),
@@ -68,6 +68,7 @@ CASES: dict[str, Case] = {
 _TRANSPORT = ("refused", "time limit", "cut body")
 #: Cases that send the good reply, or a part of it.
 _OWN_BODY = (*_TRANSPORT, "half body")
+_CONTRACT = ("NotFound", "Unavailable", "AccessDenied", "UnreadableReply")
 _RULES = ("R1", "R3", "E1", "E4", "Q1")
 
 
@@ -154,15 +155,16 @@ class FakeSite:
         transport changes. Any other socket that leaves this machine raises
         RealNetworkRefused.
         """
-        with _PATCHING:
-            _SITES.append(self)
-            if len(_SITES) == 1:
-                _PATCHES.extend(_take_over())
         try:
+            with _PATCHING:
+                _SITES.append(self)
+                if not _PATCHES:
+                    _take_over()
             yield self
         finally:
             with _PATCHING:
-                _SITES.remove(self)
+                if self in _SITES:
+                    _SITES.remove(self)
                 while _PATCHES and not _SITES:
                     _PATCHES.pop().stop()
 
@@ -199,7 +201,7 @@ _PATCHES: list = []
 _PATCHING = threading.Lock()
 
 
-def _take_over() -> list:
+def _take_over() -> None:
     """Send HTTPAdapter requests to the newest site, and block other hosts."""
     connect, resolve = socket.socket.connect, socket.getaddrinfo
 
@@ -215,12 +217,11 @@ def _take_over() -> list:
         _refuse_remote(host)
         return resolve(host, *args, **kwargs)
 
-    patches = [mock.patch.object(HTTPAdapter, "send", send),
-               mock.patch.object(socket.socket, "connect", local_connect),
-               mock.patch.object(socket, "getaddrinfo", local_resolve)]
-    for patch in patches:
+    for patch in (mock.patch.object(HTTPAdapter, "send", send),
+                  mock.patch.object(socket.socket, "connect", local_connect),
+                  mock.patch.object(socket, "getaddrinfo", local_resolve)):
         patch.start()
-    return patches
+        _PATCHES.append(patch)  # at once, so that an interrupt leaves none behind
 
 
 def _deliver(site: FakeSite, adapter: HTTPAdapter,
@@ -421,16 +422,32 @@ def _due(name: str) -> str:
     return CASES[name].error.replace("|", " or ")
 
 
+def _contract_names(exc: Exception, errors: Any) -> set[str]:
+    """The names of the nearest contract class of *exc*.
+
+    An AccessDenied can be a subclass of Unavailable and is not one here.
+    """
+    # A test can give only the classes that its cases need.
+    classes = {name: getattr(errors, name, ()) for name in _CONTRACT}
+    for kind in type(exc).__mro__:
+        names = {name for name, wanted in classes.items()
+                 if kind in (wanted if isinstance(wanted, tuple) else (wanted,))}
+        if names:
+            return names
+    return set()
+
+
 def _wrong_error(name: str, label: str, exc: Exception, errors: Any) -> list[str]:
     case = CASES[name]
     due = case.error.split("|")
     raised = type(exc).__name__
-    if not isinstance(exc, tuple(getattr(errors, n) for n in due)):
+    if not _contract_names(exc, errors).intersection(due):
         text = engine.redact(str(exc))[:120]
         return [f"E1 [{label}]: raised {raised} instead of {_due(name)}: {text!r}"]
     breaks = []
-    # An error of requests that reaches the caller is the reason itself.
-    wrapped = not isinstance(exc, requests.RequestException)
+    # An error of requests that reaches the caller is the reason itself. A class
+    # of the client that inherits one (E6) is not.
+    wrapped = not type(exc).__module__.startswith("requests")
     from_requests = isinstance(exc.__context__, requests.RequestException)
     if wrapped and exc.__cause__ is None and (name in _TRANSPORT or from_requests):
         breaks.append(f"E1 [{label}]: {raised} has no __cause__")
