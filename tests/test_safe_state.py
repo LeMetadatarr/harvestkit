@@ -266,14 +266,20 @@ def test_an_old_shared_dataset_is_not_complete_for_a_stopped_source(tmp_path, mo
     assert manifest(tmp_path)["sources"]["more"] == {"state": "partial", "reason": "stopped"}
 
 
+@pytest.mark.parametrize("id_field", ["id", ""])
 def test_a_refresh_keeps_the_rows_of_a_source_that_is_not_imported(tmp_path, monkeypatch,
-                                                                   caplog):
+                                                                   caplog, id_field):
     monkeypatch.setattr(engine, "_REGISTRY", {})
     old_shared(tmp_path)
-    make(edition=2).run(tmp_path, refresh=True)
-    assert [r["id"] for r in rows(tmp_path)] == [*"abcde", "m0"]
-    assert manifest(tmp_path)["kept_rows"] == 1
+    old = (tmp_path / "letters.jsonl").read_bytes()
+    make(edition=2, id_field=id_field).run(tmp_path, refresh=True)
     assert "of no known source" in caplog.text
+    if id_field:
+        assert [r["id"] for r in rows(tmp_path)] == [*"abcde", "m0"]
+        assert manifest(tmp_path)["kept_rows"] == 1
+    else:  # no id to merge by: the old file stays beside the new one
+        assert ids(tmp_path) == "abcde"
+        assert (tmp_path / "letters.jsonl.kept-1").read_bytes() == old
 
 
 def test_a_source_that_fails_on_its_first_page_is_partial(tmp_path):
@@ -330,12 +336,12 @@ def test_a_source_with_its_own_run_can_refresh(tmp_path):
 
 
 def test_a_refresh_completes_when_a_removed_source_has_its_checkpoint_renamed(tmp_path):
-    make().run(tmp_path)
-    More().run(tmp_path)
-    make(edition=2).run(tmp_path, refresh=True)
+    make(id_field="id").run(tmp_path)
+    type("More", (More,), {"id_field": "id"})().run(tmp_path)
+    make(edition=2, id_field="id").run(tmp_path, refresh=True)
     assert {r["edition"] for r in rows(tmp_path)} == {1}
     (tmp_path / "more_checkpoint.json").rename(tmp_path / "more_checkpoint.json.removed")
-    make(edition=2).run(tmp_path, refresh=True)
+    make(edition=2, id_field="id").run(tmp_path, refresh=True)
     assert [(r["id"], r["edition"]) for r in rows(tmp_path)] == [
         *((i, 2) for i in "abcde"), ("x", 1)]
     assert manifest(tmp_path)["state"] == "complete"
