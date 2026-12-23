@@ -457,17 +457,16 @@ def _copy_breaks(label: str, exc: Exception) -> list[str]:
             after = _facts(make(exc))
         except Exception as error:
             text = engine.redact(str(error))[:120]
-            lost = f"all of it: {how} raised {type(error).__name__}: {text}"
+            what = f"raises {type(error).__name__} ({text}) in"
         else:
             changed = [key for key in before if before[key] != after[key]]
             if not changed:
                 continue
-            lost = f"{', '.join(changed)} after"
-        found.setdefault(lost, []).append(how)
+            what = f"loses {', '.join(changed)} after"
+        found.setdefault(what, []).append(how)
     raised = type(exc).__name__
-    return [f"copy [{label}]: {raised} loses {lost}"
-            + (f" {', '.join(how)}" if lost.endswith(" after") else "")
-            for lost, how in found.items()]
+    return [f"copy [{label}]: {raised} {what} {', '.join(hows)}"
+            for what, hows in found.items()]
 
 
 def _wrong_error(name: str, label: str, exc: Exception, errors: Any) -> list[str]:

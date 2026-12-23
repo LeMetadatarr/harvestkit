@@ -738,8 +738,8 @@ def test_an_error_that_a_copy_changes(site, kind, extra, lost):
 
 def test_an_error_that_cannot_be_copied(site):
     [line] = copy_breaks(site, raising(site, NeedsStatus, retry_after=None))
-    assert line.startswith("copy [500]: NeedsStatus loses all of it: pickle raised "
-                           "TypeError: ")
+    assert line.startswith("copy [500]: NeedsStatus raises TypeError (")
+    assert line.endswith(") in pickle, copy.copy, copy.deepcopy")
 
 
 def test_an_error_with_an_object_among_its_arguments_passes(site):
