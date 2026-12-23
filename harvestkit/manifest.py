@@ -8,6 +8,9 @@
                            "failed": {"count": 1, "ids": ["17"]}}},
      "rows": 5120}
 
+The reason ``cut`` is a source that the site ended before all of its catalogue;
+``cut`` names the parts. A refresh replaces the dataset also then.
+
 A dataset that a run is writing has no ``rows``. A refresh that kept rows which
 no known source wrote counts them in ``kept_rows``. Rows without an id are not
 merged: the old file stays beside the new one. ``kept_files`` names the old files
@@ -24,7 +27,7 @@ import os
 import shutil
 from collections import Counter
 from pathlib import Path
-from typing import Any, Dict, Iterable, Iterator, Optional, Tuple
+from typing import Any, Dict, Iterable, Iterator, List, Optional, Tuple
 
 from harvestkit.checkpoint import (
     _ckpt_path,
@@ -73,6 +76,13 @@ def _checkpoints(dataset: str, output_dir: Path,
             yield name, ckpt
 
 
+def cut_names(cut: List[str]) -> str:
+    """The first names of the cut parts, and how many there are when more."""
+    named = ", ".join(cut[:MAX_FAILED_IDS])
+    more = len(cut) - MAX_FAILED_IDS
+    return f"{named} and {more} more, {len(cut)} in all" if more > 0 else named
+
+
 def _source_state(ckpt: Dict[str, Any]) -> Dict[str, Any]:
     if ckpt.get("cursor", 0) is not None:
         reason = "stopped"
@@ -80,9 +90,11 @@ def _source_state(ckpt: Dict[str, Any]) -> Dict[str, Any]:
         reason = "failed items"
     elif "lost" in ckpt:
         reason = "lost rows"
+    elif "cut" in ckpt:
+        reason = "cut"
     else:
         return {"state": "complete"}
-    losses = {key: ckpt[key] for key in ("failed", "lost") if key in ckpt}
+    losses = {key: ckpt[key] for key in ("failed", "lost", "cut") if key in ckpt}
     return {"state": "partial", "reason": reason, **losses}
 
 
@@ -144,16 +156,48 @@ def report_lost(dataset: str, name: str, output_dir: Path, feeding: Iterable[str
             save_checkpoint(other, {**ckpt, "lost": ckpt["total"]}, output_dir)
 
 
+def _all_sources(dataset: str, output_dir: Path) -> Dict[str, Dict[str, Any]]:
+    """The sources of the manifest, with what the checkpoints say now, and those
+    that a refresh is putting in place."""
+    sources = {**read_manifest(dataset, output_dir).get("sources", {}),
+               **source_states(dataset, output_dir)}
+    folder = refresh_dir(dataset, output_dir)
+    if not is_damaged(_manifest_path(dataset, folder)):
+        done = read_manifest(dataset, folder)
+        if _replaces(done):  # a stop can leave its rows beside the old manifest
+            sources.update({name: entry for name, entry in done["sources"].items()
+                            if entry["state"] == "partial"})
+    return sources
+
+
+def _replaces(manifest: Dict[str, Any]) -> bool:
+    """Whether the refresh of *manifest* replaces the dataset: it has rows, and
+    each of its sources is complete or cut."""
+    sources = manifest.get("sources", {}).values()
+    return bool(manifest.get("rows") and sources) and all(
+        entry["state"] == "complete" or entry.get("reason") == "cut" for entry in sources)
+
+
+def _rows_missing(dataset: str, output_dir: Path) -> bool:
+    rows = read_manifest(dataset, output_dir).get("rows")
+    return rows is not None and count_rows(dataset, output_dir) < rows
+
+
+def only_cut(dataset: str, output_dir: Path) -> bool:
+    """Whether a site that cut a source short is all that makes *dataset* partial."""
+    reasons = {entry["reason"] for entry in _all_sources(dataset, output_dir).values()
+               if entry["state"] == "partial"}
+    return reasons == {"cut"} and not _rows_missing(dataset, output_dir)
+
+
 def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
     """Why *dataset* is not complete, or "". The checkpoints tell what an older
     version did not write in a manifest."""
-    sources = {**read_manifest(dataset, output_dir).get("sources", {}),
-               **source_states(dataset, output_dir)}
     reasons = []
-    rows = read_manifest(dataset, output_dir).get("rows")
-    if rows is not None and count_rows(dataset, output_dir) < rows:
+    if _rows_missing(dataset, output_dir):
+        rows = read_manifest(dataset, output_dir)["rows"]
         reasons.append(f"the file has {count_rows(dataset, output_dir)} of {rows} rows")
-    for name, entry in sources.items():
+    for name, entry in _all_sources(dataset, output_dir).items():
         if entry["state"] == "partial":
             text = f"{name}: {entry['reason']}"
             if "failed" in entry:
@@ -162,6 +206,11 @@ def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
                     text += f" ({', '.join(entry['failed']['ids'])})"
             if "lost" in entry:
                 text += f", at least {entry['lost']} rows lost"
+            if "cut" in entry:
+                if entry["reason"] != "cut":
+                    text += ", cut"
+                if ids:
+                    text += f" ({cut_names(entry['cut'])})"
             reasons.append(text)
     return "; ".join(reasons)
 
@@ -187,8 +236,11 @@ def start_refresh(dataset: str, name: str, expected: Iterable[str], output_dir: 
                     folder.resolve(), set_aside(folder).name)
     manifest = read_manifest(dataset, folder)
     sources = manifest.get("sources", {})
-    failed = any(entry.get("reason") in ("failed items", "lost rows")
-                 for source, entry in sources.items()
+    # A cut source starts again only when no other source would lose what it has.
+    ended = not any(entry.get("reason") in ("stopped", "not started")
+                    for entry in sources.values())
+    again = ("failed items", "lost rows", *(("cut",) if ended else ()))
+    failed = any(entry.get("reason") in again for source, entry in sources.items()
                  if source == name or source.startswith(f"{name}."))
     if not sources or manifest["state"] == "complete" or failed:
         # Renamed first: a stop while files are removed leaves no half refresh.
@@ -292,11 +344,11 @@ def _keep_copy(path: Path) -> Path:
 def _keep_old_files(dataset: str, id_field: str, feeding: Iterable[str],
                     output_dir: Path, folder: Path) -> None:
     """Keep each old JSONL file whose new one lacks some of its rows, unless each
-    source collected both with the same options."""
+    source collected both with the same options and none was cut short."""
     new = dict(_checkpoints(dataset, folder, feeding))
     old_ones = list(_checkpoints(dataset, output_dir, feeding))
     # With no checkpoint, nothing tells what the old files hold.
-    if old_ones and all(ckpt.get("options") is not None
+    if old_ones and not any("cut" in ckpt for ckpt in new.values()) and all(ckpt.get("options") is not None
                         and ckpt["options"] == new.get(name, {}).get("options")
                         for name, ckpt in old_ones):
         return
@@ -315,8 +367,9 @@ def _keep_old_files(dataset: str, id_field: str, feeding: Iterable[str],
 
 def finish_refresh(dataset: str, output_dir: Path, id_field: str,
                    feeding: Iterable[str]) -> bool:
-    """Put the files of a complete refresh in place. False when there is none,
-    or when it has no rows: that is a fault of the source, not a new dataset.
+    """Put the files of a refresh in place when each source is complete or cut.
+    False when there is no such refresh, or when it has no rows: that is a fault
+    of the source, not a new dataset.
 
     The manifest goes last. While it is in the folder, a stop is not final: the
     next call moves the files that are left.
@@ -326,7 +379,7 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
     if is_damaged(manifest):
         return False  # start_refresh sets the folder aside
     done = read_manifest(dataset, folder)
-    if done.get("state") != "complete" or not done.get("rows"):
+    if not _replaces(done):
         return False
     move_set_aside(folder, output_dir)
     if _jsonl_path(dataset, folder).exists():

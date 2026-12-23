@@ -48,6 +48,41 @@ The first cursor is `0`. Override `initial_cursor()` for another one. A cursor i
 
 `fetch()` calls `self.item_failed(item_id)` for an item that it could not get. The dataset is then partial.
 
+## A site that cuts the catalogue short
+
+Some sites answer only the first part of a long list. `fetch()` then calls
+`self.cut_short(name)` with a name of the part, and gives no next cursor for it.
+The dataset is partial, and a refresh still replaces it.
+
+```python
+# capped.py
+from pathlib import Path
+from harvestkit import Source, read_manifest
+
+
+class Capped(Source):
+    name = "capped"
+    default_delay = 0  # this source sends no request
+
+    def fetch(self, cursor):
+        if cursor == 2:  # the site answers no more than two entries
+            self.cut_short("films")
+            return [], None
+        return [{"n": cursor}], cursor + 1
+
+
+folder = Path("capped-data")
+Capped().run(folder)
+manifest = read_manifest("capped", folder)
+print(manifest["state"], manifest["sources"]["capped"])
+```
+
+```text
+partial {'state': 'partial', 'reason': 'cut', 'cut': ['films']}
+```
+
+A run of the complete harvest fetches nothing. `--refresh` asks the site again.
+
 ## Ready classes
 
 | Class | Set | Write |

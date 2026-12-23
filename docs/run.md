@@ -53,6 +53,7 @@ complete
 - When a refresh stops, the next `--refresh` continues it. A run without the option goes on with the old dataset.
 - A dataset with several sources is replaced when each of them was refreshed.
 - A refresh that ends with failed items, or with no rows, does not replace the dataset. Its files stay in the folder, and the next `--refresh` starts again.
+- A source that the site cut short, see [A site that cuts the catalogue short](write-a-source.md#a-site-that-cuts-the-catalogue-short), does not stop the replacement. The manifest stays `partial` with the reason `cut`, and `publish` treats the dataset as partial. The old file stays when the new one lacks some of its rows, also when the `row_options` are equal. With an `id_field`, only a missing id counts. So each refresh of a cut source that lacks old rows keeps one more full copy of the dataset. In a shared dataset, a cut source keeps what it has collected while another source is still to be refreshed. harvestkit 0.4.1a1 and older reads a cut dataset as complete.
 - The files that a source keeps in `self._output_dir` are collected again, and an old file that the refresh does not write stays.
 - For a source that was renamed or removed, rename its file `{source}_checkpoint.json`, in the dataset folder and in `{name}.refresh`, for example to `{source}_checkpoint.json.removed`. Otherwise the refresh waits for it.
 - A refresh replaces the rows of its sources. When the new dataset lacks rows of the old one, the old file stays as `{name}.jsonl.kept-1`, or the next free number, with a warning. See [Options that select rows](#options-that-select-rows).
@@ -71,7 +72,7 @@ class Albums(Source):
 
 When the old and the new harvest have the same values, a row that the new one
 lacks is gone from the catalogue, and the refresh drops it. The old file stays
-in all other cases: the values differ, the source has `row_options = None` (the
+in all other cases: a source was cut short, the values differ, the source has `row_options = None` (the
 default), the checkpoint records no values, or a harvest went on with other
 values. A source that has no such option sets `row_options = ()`. A source
 without an `id_field` compares whole rows, so a changed row counts as lost.

@@ -59,6 +59,7 @@ from harvestkit.credentials import _loggable, _redact_exception, _storable, reda
 from harvestkit.manifest import (
     MAX_FAILED_IDS,
     _manifest_path,
+    cut_names,
     finish_refresh,
     mark_started,
     read_manifest,
@@ -66,6 +67,7 @@ from harvestkit.manifest import (
     report_lost,
     source_states,
     start_refresh,
+    why_partial,
 )
 
 LOG = logging.getLogger("metadatarr.scrapers")
@@ -130,6 +132,7 @@ class Source(ABC):
             raise ValueError(f"{type(self).__name__} must set a class-level `name`")
         self.throttle = Throttle(min_delay=self.default_delay if delay is None else delay)
         self._failed: List[str] = []
+        self._cut: List[str] = []
 
     # -- optional CLI hooks -------------------------------------------------
     @classmethod
@@ -197,6 +200,13 @@ class Source(ABC):
         """Call this in :meth:`fetch` for an item that it leaves out because it
         could not get it. The manifest then says ``partial`` and names the item."""
         self._failed.append(redact(str(item_id), self.private_url))
+
+    def cut_short(self, name: Any) -> None:
+        """Call this in :meth:`fetch` when the site ends the part *name* of the
+        catalogue before all of it, and return no next cursor for that part. The
+        manifest then says ``partial``, ``cut``, and a refresh still replaces
+        the dataset."""
+        self._cut.append(redact(str(name), self.private_url))
 
     def _for_checkpoint(self, state: Dict[str, Any]) -> Dict[str, Any]:
         """*state* with no credential in its cursor, and with the names of what
@@ -266,6 +276,10 @@ class Source(ABC):
                carry=False)
         if finish_refresh(dataset, output_dir, self.id_field, feeding):
             LOG.info("[%s] the refresh replaced the dataset", self.name)
+            sources = read_manifest(dataset, output_dir)["sources"]
+            if any("cut" in entry for entry in sources.values()):
+                LOG.warning("[%s] the dataset is partial: %s", self.name,
+                            why_partial(dataset, output_dir))
         elif own_run and not any(folder.glob("*_checkpoint.json")):
             raise SystemExit(
                 f"[{self.name}] the run() of this source writes no checkpoint, so "
@@ -274,7 +288,7 @@ class Source(ABC):
         else:
             open_sources = [name for name, entry in
                             read_manifest(dataset, folder)["sources"].items()
-                            if entry["state"] == "partial"]
+                            if entry["state"] == "partial" and entry.get("reason") != "cut"]
             LOG.warning("[%s] the old dataset stays, because the refresh in %s is not "
                         "complete for: %s. For a source that was renamed or removed, "
                         "rename its file {name}_checkpoint.json in %s and in the "
@@ -307,6 +321,7 @@ class Source(ABC):
         # sibling datasets) without re-plumbing output_dir through the cursor.
         self._output_dir = output_dir
         self._failed.clear()
+        self._cut.clear()
         self._set_aside_damaged(dataset, output_dir)
         feeding = self._feeding(dataset)
         expected = {*expected, *self.sources_of_dataset()}
@@ -331,6 +346,14 @@ class Source(ABC):
         # every row again for a source with no id_field.
         if cursor is None and "cursor" in ckpt:
             report(dataset, output_dir, feeding, expected, rows=total)
+            if "cut" in ckpt and not ("failed" in ckpt or "lost" in ckpt):
+                shared = len(read_manifest(dataset, output_dir)["sources"]) > 1
+                LOG.warning("[%s] the site cut %s short: %d rows, nothing fetched. "
+                            "--refresh asks again%s", self.name, cut_names(ckpt["cut"]),
+                            total, ", and replaces the dataset when its other sources "
+                            "are refreshed too" if shared else
+                            " and replaces the dataset")
+                return total
             stale = [_ckpt_path(self.name, output_dir)]
             if not self.id_field:
                 stale.append(_jsonl_path(dataset, output_dir))
@@ -346,6 +369,7 @@ class Source(ABC):
             cursor = self.restore_cursor(cursor, ckpt["omitted"])
             if cursor == self.initial_cursor():  # the failed items come again
                 ckpt.pop("failed", None)
+                ckpt.pop("cut", None)
 
         # "partial" before the first fetch, so that no stop leaves "complete".
         report(dataset, output_dir, feeding, expected)
@@ -429,9 +453,13 @@ class Source(ABC):
         return ckpt
 
     def _losses(self, ckpt: Dict[str, Any]) -> Dict[str, Any]:
-        """What the harvest lacks so far: the gap, and the failed items with
-        those of the page that was just fetched."""
+        """What the harvest lacks so far: the gap, and the failed items and cut
+        parts with those of the page that was just fetched."""
         losses = {"lost": ckpt["lost"]} if "lost" in ckpt else {}
+        cut = list(dict.fromkeys([*ckpt.get("cut", ()), *self._cut]))
+        self._cut.clear()
+        if cut:
+            losses["cut"] = cut
         failed = ckpt.get("failed", {"count": 0, "ids": []})
         if self._failed:
             failed = {"count": failed["count"] + len(self._failed),
