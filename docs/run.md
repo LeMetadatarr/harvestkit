@@ -55,13 +55,35 @@ complete
 - A refresh that ends with failed items, or with no rows, does not replace the dataset. Its files stay in the folder, and the next `--refresh` starts again.
 - The files that a source keeps in `self._output_dir` are collected again, and an old file that the refresh does not write stays.
 - For a source that was renamed or removed, rename its file `{source}_checkpoint.json`, in the dataset folder and in `{name}.refresh`, for example to `{source}_checkpoint.json.removed`. Otherwise the refresh waits for it.
-- A refresh replaces the rows of its sources. A row that the catalogue no longer has is gone, and no copy of the old file stays. Copy the file first if you need it.
+- A refresh replaces the rows of its sources. When the new dataset lacks rows of the old one, the old file stays as `{name}.jsonl.kept-1`, or the next free number, with a warning. See [Options that select rows](#options-that-select-rows).
 - The exception is a dataset with rows that no checkpoint accounts for, such as those of a removed source or of a harvest by an older version. With an `id_field`, the old rows that the refresh did not collect are then added, and the manifest counts them in `kept_rows`. Without an `id_field`, or when an old row with an empty one was not collected again, the old file stays as `{name}.jsonl.kept-1`, or the next free number.
 - `--refresh` also works for a source with its own `run()`, when that `run()` uses the harvest of the engine. Another one ends with a message, and the dataset is unchanged.
 
+## Options that select rows
+
+A source names the attributes that select which rows it collects. The checkpoint
+records their values.
+
+```py
+class Albums(Source):
+    row_options = ("start", "end")
+```
+
+When the old and the new harvest have the same values, a row that the new one
+lacks is gone from the catalogue, and the refresh drops it. The old file stays
+in all other cases: the values differ, the source has `row_options = None` (the
+default), the checkpoint records no values, or a harvest went on with other
+values. A source that has no such option sets `row_options = ()`. A source
+without an `id_field` compares whole rows, so a changed row counts as lost.
+
+The warning names the kept file and its size, and the manifest lists it in
+`kept_files`. harvestkit deletes no kept file. A source without `row_options`
+keeps one at each refresh in which the catalogue removed a row, so delete the
+files that you do not need.
+
 ## Resume
 
-A run of a complete harvest fetches nothing and logs a warning. To harvest again, use `--refresh`, or move away the files that the warning names.
+A run of a complete harvest fetches nothing and logs a warning. To harvest again, use `--refresh`, or move away the files that the warning names. A refresh replaces the dataset. To keep it and collect other rows, such as a higher range of ids, use `--output` with another folder.
 
 A crash can stop a run while it writes. The next run cuts off a part of a row at the end of the dataset file and fetches its page again. This cut never removes a whole row. Deduplication drops the repeated rows. For a source without an `id_field`, the checkpoint records where the page starts, and the run cuts off the copy of the page. A page that the site changed in the meantime stays two times.
 

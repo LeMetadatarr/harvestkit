@@ -14,6 +14,7 @@ A harvest writes three files to the output folder.
 | `{name}.jsonl` | One JSON object on each line, in UTF-8 |
 | `{name}_checkpoint.json` | Cursor and number of rows |
 | `{name}_manifest.json` | `complete` or `partial`, and why |
+| `{name}.jsonl.kept-N` | An old dataset that a refresh or a run did not fully take over. See [run.md](run.md) |
 
 The rows have the keys that the source gives them, for example `{"id": "12345", "title": "Example Show", "year": 2020}`.
 
