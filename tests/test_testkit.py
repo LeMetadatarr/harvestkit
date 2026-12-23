@@ -682,6 +682,91 @@ def test_a_json_service_fails_with_a_json_body(site):
     assert "Just a moment" in session.get("https://api.example.com/search").text
 
 
+class LosesText(Unavailable):
+    """Its class is called again with the text, which it wraps a second time."""
+
+    def __init__(self, what, status=None, retry_after=None):
+        super().__init__(f"{what} failed", status, retry_after)
+
+
+class NeedsStatus(Unavailable):
+    def __init__(self, message, status, *, retry_after):
+        super().__init__(message, status, retry_after)
+
+
+class ForgetsStatus(Unavailable):
+    def __reduce__(self):
+        return type(self), self.args
+
+
+class Holds:
+    pass
+
+
+class HoldsAnObject(Unavailable):
+    """Its arguments are equal after a copy, but are other objects."""
+
+    def __init__(self, message, status=None, retry_after=None, held=None):
+        super().__init__(message, status, retry_after)
+        self.args = (message, status, retry_after, held or Holds())
+
+    def __str__(self):
+        return f"{self.args[0]} {self.args[3]!r}"
+
+
+def raising(site, kind, **extra):
+    """A call that fails with *kind* after a request."""
+    def call():
+        reply = site.session().get("https://api.example.com/shows/1")
+        raise kind("get_show 1", reply.status_code, **extra)
+
+    return call
+
+
+def copy_breaks(site, call):
+    return breaks(call, site, cases=["500"], skip=("E1",))
+
+
+@pytest.mark.parametrize("kind, extra, lost", [
+    (LosesText, {}, "str, args after pickle, copy.copy, copy.deepcopy"),
+    (ForgetsStatus, {}, "status after pickle, copy.copy, copy.deepcopy"),
+])
+def test_an_error_that_a_copy_changes(site, kind, extra, lost):
+    assert copy_breaks(site, raising(site, kind, **extra)) == [
+        f"copy [500]: {kind.__name__} loses {lost}"]
+
+
+def test_an_error_that_cannot_be_copied(site):
+    [line] = copy_breaks(site, raising(site, NeedsStatus, retry_after=None))
+    assert line.startswith("copy [500]: NeedsStatus raises TypeError (")
+    assert line.endswith(") in pickle, copy.copy, copy.deepcopy")
+
+
+def test_an_error_with_an_object_among_its_arguments_passes(site):
+    check_failures(raising(site, HoldsAnObject), errors, site, cases=["500"])
+
+
+def test_the_copy_rule_can_be_skipped(site):
+    check_failures(raising(site, LosesText), errors, site, cases=["500"],
+                   skip=("copy",))
+
+
+def test_a_listing_checks_the_copy_of_its_errors(site):
+    two_pages(site)
+
+    def all_shows():
+        try:
+            return Paged(site.session()).all_shows()
+        except Unavailable as exc:
+            raise LosesText("all_shows", exc.status) from exc
+
+    with pytest.raises(AssertionError) as caught:
+        check_search_stops(all_shows, errors, site, cases=["500"])
+    assert str(caught.value).split("\n")[1:] == [
+        "copy [500 after 1]: LosesText loses str, args after "
+        "pickle, copy.copy, copy.deepcopy"]
+
+
 def test_a_rule_can_be_skipped(site):
     client = NoRetryAfter(site.session())
     check_failures(lambda: client.get_show(1), errors, site, skip=("E4",))
