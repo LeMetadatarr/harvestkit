@@ -63,7 +63,8 @@ selector, only a first page without rows raises.
 `{name}_manifest.json` says whether the dataset is `complete` or `partial`. It
 is `partial` before the first fetch. It is `complete` when each source of the
 dataset reached its end and left nothing out. The sources of a dataset are those
-with a checkpoint for it.
+with a checkpoint for it. A checkpoint of an older version names no dataset, so a
+second source of an old folder shows only when its module is imported.
 
 A source that writes under several names, one for each query, returns all of
 them from `sources_of_dataset()`. A query that did not run then shows in the
@@ -97,6 +98,7 @@ same time.
 
 `publish` pushes a `partial` dataset with a warning, and the dataset card says
 that it is partial. `require_complete=True` (`--require-complete`) refuses it.
+A file with fewer rows than the `rows` of its manifest is partial also.
 Without a manifest, the checkpoints decide.
 
 ### Refresh
@@ -158,7 +160,9 @@ A refresh keeps the rows that no checkpoint accounts for, such as the rows of
 such a source, or of a harvest by an older version. With an `id_field`, the old
 rows that the refresh did not collect are added to the new dataset, and the
 manifest counts them in `kept_rows`. Without an `id_field`, the old file stays
-beside the new one as `{name}.jsonl.kept-1`.
+beside the new one as `{name}.jsonl.kept-1`. A row with an empty `id_field`
+cannot be matched: when the refresh does not collect the same row, it is not
+added, and the old file stays as `{name}.jsonl.kept-1` in the same way.
 
 On the command line, `--refresh` also works for a source with its own `run()`,
 when that `run()` uses the harvest of the engine. Another one ends with a message,

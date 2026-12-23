@@ -9,7 +9,8 @@
      "rows": 5120}
 
 A dataset that a run is writing has no ``rows``. A refresh that kept rows which
-no known source wrote counts them in ``kept_rows``.
+no known source wrote counts them in ``kept_rows``. Rows without an id are not
+merged: the old file stays beside the new one.
 
 The sources of a dataset are those with a checkpoint for it, and those that
 :meth:`harvestkit.engine.Source.sources_of_dataset` names.
@@ -20,6 +21,7 @@ import json
 import logging
 import os
 import shutil
+from collections import Counter
 from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional, Tuple
 
@@ -142,6 +144,9 @@ def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
     sources = {**read_manifest(dataset, output_dir).get("sources", {}),
                **source_states(dataset, output_dir)}
     reasons = []
+    rows = read_manifest(dataset, output_dir).get("rows")
+    if rows is not None and count_rows(dataset, output_dir) < rows:
+        reasons.append(f"the file has {count_rows(dataset, output_dir)} of {rows} rows")
     for name, entry in sources.items():
         if entry["state"] == "partial":
             text = f"{name}: {entry['reason']}"
@@ -201,29 +206,31 @@ def _row_id(line: str, id_field: str) -> Optional[str]:
 
 
 def _keep_unknown_rows(dataset: str, id_field: str, feeding: Iterable[str],
-                       output_dir: Path, folder: Path) -> int:
+                       output_dir: Path, folder: Path,
+                       sources: Dict[str, Dict[str, Any]]) -> None:
     """Keep the rows of the old dataset that no checkpoint accounts for.
 
-    With ids, the old rows that the new dataset lacks are added to it. Without,
-    the old file is renamed and stays beside the new one.
+    With ids, the old rows whose id the new dataset lacks are added to it. A row
+    without an id cannot be matched: it is not added, and the old file is renamed
+    and stays beside the new one, as for a dataset without ids.
     """
+    def added(where: Path) -> int:
+        return sum(ckpt.get("added", 0)
+                   for _, ckpt in _checkpoints(dataset, where, feeding))
+
     old = _jsonl_path(dataset, output_dir)
-    written = sum(ckpt.get("added", 0)
-                  for _, ckpt in _checkpoints(dataset, output_dir, feeding))
-    unknown = count_rows(dataset, output_dir) - written
+    unknown = count_rows(dataset, output_dir) - added(output_dir)
     if unknown <= 0:
-        return 0
+        return
     if not id_field:
         aside = set_aside(old, "kept")
         LOG.warning("%d rows of %s are of no known source; the old file is now %s",
                     unknown, old.name, aside.name)
-        return 0
+        return
     end_last_line(dataset, folder)
     new = _jsonl_path(dataset, folder)
     ids = load_existing_ids(dataset, id_field, folder) - {""}
-    with open(new, encoding="utf-8") as fh:  # rows without an id: by their text
-        blank = {line.rstrip("\n") for line in fh if _row_id(line, id_field) is None}
-    kept = 0
+    blank: Counter = Counter()  # rows without an id that only the old file has
     with open(old, encoding="utf-8") as source, open(new, "a", encoding="utf-8",
                                                     newline="\n") as target:
         for line in source:
@@ -231,13 +238,25 @@ def _keep_unknown_rows(dataset: str, id_field: str, feeding: Iterable[str],
             if not line.strip():
                 continue
             value = _row_id(line, id_field)
-            if line not in blank if value is None else value not in ids:
+            if value is None:
+                blank[line] += 1
+            elif value not in ids:
                 target.write(line + "\n")
-                kept += 1
+    with open(new, encoding="utf-8") as fh:
+        blank -= Counter(line.rstrip("\n") for line in fh)
+    # Counted from the files, so that a second try after a stop gives the same.
+    rows = count_rows(dataset, folder)
+    kept = max(rows - added(folder), 0)
+    _write(dataset, sources, folder, rows, kept)
     if kept:
         LOG.warning("%d rows of %s are of no known source; the refresh keeps the %d "
                     "that it did not collect", unknown, old.name, kept)
-    return kept
+    # Rows that an earlier refresh kept are not a reason to set the file aside.
+    if blank and unknown > read_manifest(dataset, output_dir).get("kept_rows", 0):
+        # Last: a stop before this line does all of the above again.
+        LOG.warning("%d rows of %s have no id and are not in the new dataset; the "
+                    "old file is now %s", sum(blank.values()), old.name,
+                    set_aside(old, "kept").name)
 
 
 def finish_refresh(dataset: str, output_dir: Path, id_field: str,
@@ -256,9 +275,8 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
     if done.get("state") != "complete" or not done.get("rows"):
         return False
     if _jsonl_path(dataset, folder).exists():
-        kept = _keep_unknown_rows(dataset, id_field, feeding, output_dir, folder)
-        if kept:
-            _write(dataset, done["sources"], folder, count_rows(dataset, folder), kept)
+        _keep_unknown_rows(dataset, id_field, feeding, output_dir, folder,
+                           done["sources"])
     files = [p for p in sorted(folder.rglob("*"))
              if p.is_file() and p != manifest and p.suffix != ".tmp"]
     sync(*files, manifest)
