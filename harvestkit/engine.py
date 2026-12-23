@@ -119,6 +119,11 @@ class Source(ABC):
     #: Names, without ``.jsonl``, of other JSONL files that :meth:`fetch`
     #: appends to in ``self._output_dir``. A run repairs their last line too.
     sidecars: Tuple[str, ...] = ()
+    #: Names of the attributes that select which rows are collected, such as
+    #: ``("start", "end")``. A refresh with the same values drops the rows that
+    #: the catalogue lost. With other values, or with None, a refresh that drops
+    #: rows keeps the old file.
+    row_options: Optional[Tuple[str, ...]] = None
 
     def __init__(self, *, delay: Optional[float] = None) -> None:
         if not self.name:
@@ -330,7 +335,9 @@ class Source(ABC):
             if not self.id_field:
                 stale.append(_jsonl_path(dataset, output_dir))
             LOG.warning("[%s] already complete, %d rows, nothing fetched. To harvest "
-                        "again, use --refresh, or move away %s", self.name, total,
+                        "again, move away %s. --refresh collects all again and replaces "
+                        "the dataset. To keep it and collect other rows, use --output "
+                        "with another folder", self.name, total,
                         " and ".join(str(f.resolve()) for f in stale))
             return total
         LOG.info("[%s] resuming: cursor=%r, %d rows already collected",
@@ -353,6 +360,12 @@ class Source(ABC):
     def _walk(self, dataset: str, output_dir: Path, limit: int, ckpt: Dict[str, Any],
               cursor: Cursor, seen: set, total: int) -> Tuple[Dict[str, Any], int]:
         """Fetch and write pages from *cursor* on."""
+        options = (None if self.row_options is None else
+                   {name: repr(getattr(self, name)) for name in self.row_options})
+        # Rows of other options in the same harvest: it has no one selection.
+        if "cursor" in ckpt and ckpt.get("options") != options:
+            options = None
+        ckpt = {**ckpt, "options": options}
         while True:
             rows, next_cursor = self.fetch(cursor)
 
@@ -379,7 +392,7 @@ class Source(ABC):
             # Checkpoint the *next* cursor so a restart doesn't re-fetch this page.
             ckpt = {**self._losses(ckpt), "cursor": next_cursor, "total": total,
                     "size": dataset_size(dataset, output_dir), "dataset": dataset,
-                    "added": ckpt.get("added", 0) + len(fresh)}
+                    "added": ckpt.get("added", 0) + len(fresh), "options": options}
             save_checkpoint(self.name, self._for_checkpoint(ckpt), output_dir)
             LOG.info("[%s] cursor=%r -> +%d rows (total=%d)",
                      self.name, self._for_log(cursor), len(fresh), total)

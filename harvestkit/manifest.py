@@ -10,7 +10,8 @@
 
 A dataset that a run is writing has no ``rows``. A refresh that kept rows which
 no known source wrote counts them in ``kept_rows``. Rows without an id are not
-merged: the old file stays beside the new one.
+merged: the old file stays beside the new one. ``kept_files`` names the old files
+that a refresh left there.
 
 The sources of a dataset are those with a checkpoint for it, and those that
 :meth:`harvestkit.engine.Source.sources_of_dataset` names.
@@ -105,6 +106,8 @@ def _write(dataset: str, sources: Dict[str, Dict[str, Any]], output_dir: Path,
     old = read_manifest(dataset, output_dir)
     if kept or old.get("kept_rows"):
         manifest["kept_rows"] = kept or old["kept_rows"]
+    if "kept_files" in old:
+        manifest["kept_files"] = old["kept_files"]
     if manifest != old:
         write_atomic(_manifest_path(dataset, output_dir),
                      json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
@@ -259,6 +262,47 @@ def _keep_unknown_rows(dataset: str, id_field: str, feeding: Iterable[str],
                     set_aside(old, "kept").name)
 
 
+def _keys(path: Path, id_field: str) -> set:
+    """The id of each row of *path*, or its line when it has none."""
+    with open(path, encoding="utf-8") as fh:
+        return {id_field and _row_id(line, id_field) or line.rstrip("\n")
+                for line in fh if line.strip()}
+
+
+def _keep_copy(path: Path) -> Path:
+    """Give *path* a second name that stays. The dataset has its file until the
+    new one replaces it, also when the run stops in between."""
+    number = 1
+    while (target := path.with_name(f"{path.name}.kept-{number}")).exists():
+        if target.samefile(path):  # made before a stop
+            return target
+        number += 1
+    try:
+        os.link(path, target)
+    except OSError:  # no hard links on this file system
+        os.replace(path, target)
+    return target
+
+
+def _keep_old_file(dataset: str, id_field: str, feeding: Iterable[str],
+                   output_dir: Path, folder: Path) -> None:
+    """Keep the old file when the new one lacks some of its rows, unless each
+    source collected both with the same options."""
+    old = _jsonl_path(dataset, output_dir)
+    if not old.exists():
+        return
+    new = dict(_checkpoints(dataset, folder, feeding))
+    if all(ckpt.get("options") is not None
+           and ckpt["options"] == new.get(name, {}).get("options")
+           for name, ckpt in _checkpoints(dataset, output_dir, feeding)):
+        return
+    lost = len(_keys(old, id_field) - _keys(_jsonl_path(dataset, folder), id_field))
+    if lost:
+        aside = _keep_copy(old)
+        LOG.warning("%d rows of %s are not in the new dataset; the old file is now "
+                    "%s (%d bytes)", lost, old.name, aside.name, aside.stat().st_size)
+
+
 def finish_refresh(dataset: str, output_dir: Path, id_field: str,
                    feeding: Iterable[str]) -> bool:
     """Put the files of a complete refresh in place. False when there is none,
@@ -277,6 +321,12 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
     if _jsonl_path(dataset, folder).exists():
         _keep_unknown_rows(dataset, id_field, feeding, output_dir, folder,
                            done["sources"])
+        _keep_old_file(dataset, id_field, feeding, output_dir, folder)
+        kept = sorted(p.name for p in output_dir.glob(f"{dataset}.jsonl.kept-*"))
+        if kept:
+            write_atomic(manifest, json.dumps(
+                {**read_manifest(dataset, folder), "kept_files": kept},
+                ensure_ascii=False, indent=2) + "\n")
     files = [p for p in sorted(folder.rglob("*"))
              if p.is_file() and p != manifest and p.suffix != ".tmp"]
     sync(*files, manifest)

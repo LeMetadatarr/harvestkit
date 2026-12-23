@@ -49,7 +49,7 @@ def manifest(folder, name="letters"):
 
 # --- a real SIGKILL at each change of the disk --------------------------------
 
-STEPS = ("replace", "fsync", "mkdir", "unlink", "rmdir")
+STEPS = ("replace", "link", "fsync", "mkdir", "unlink", "rmdir")
 
 
 class Cut:
@@ -136,12 +136,18 @@ def test_a_kill_at_any_write_loses_and_doubles_nothing(tmp_path, id_field, cut):
 
 @pytest.mark.parametrize("cut", [0, 7])
 @pytest.mark.parametrize("id_field", ["id", ""])
-def test_a_kill_in_a_refresh_leaves_the_old_or_the_new_dataset(tmp_path, id_field, cut):
+@pytest.mark.parametrize("row_options", [(), None])
+def test_a_kill_in_a_refresh_leaves_the_old_or_the_new_dataset(
+        tmp_path, row_options, id_field, cut):
+    source = {"id_field": id_field, "row_options": row_options}
+    # without ids and options, the changed rows count as lost: one file stays
+    kept = ["letters.jsonl.kept-1"] if row_options is None and not id_field else []
+
     def refresh(folder):
-        make(id_field=id_field, edition=2).run(folder, refresh=True)
+        make(edition=2, **source).run(folder, refresh=True)
 
     seen = set()
-    for folder in each_kill(tmp_path, refresh, cut, lambda f: make(id_field=id_field).run(f)):
+    for folder in each_kill(tmp_path, refresh, cut, lambda f: make(**source).run(f)):
         after_kill = {r["edition"] for r in rows(folder)}
         assert ids(folder) == "abcde" and len(after_kill) == 1
         assert manifest(folder)["state"] == "complete"
@@ -150,7 +156,7 @@ def test_a_kill_in_a_refresh_leaves_the_old_or_the_new_dataset(tmp_path, id_fiel
         assert (ids(folder), {r["edition"] for r in rows(folder)}) == ("abcde", {2})
         assert manifest(folder)["rows"] == 5
         assert sorted(p.name for p in folder.iterdir()) == [
-            "letters.jsonl", "letters_checkpoint.json", "letters_manifest.json"]
+            "letters.jsonl", *kept, "letters_checkpoint.json", "letters_manifest.json"]
     assert seen == {1, 2}  # kills before and after the replacement
 
 
@@ -655,6 +661,7 @@ def test_rows_without_an_id_do_not_grow_with_each_refresh(tmp_path):
             name = "letters"
             id_field = "id"
             default_delay = 0.0
+            row_options = ()
 
             def fetch(self, cursor):
                 rows = [{"id": "a", "v": edition}, {"id": "", "v": edition, "n": "No Id"}]
