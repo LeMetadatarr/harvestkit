@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from harvestkit import Source, run_cli
+from harvestkit.checkpoint import append_rows
 
 
 class Range(Source):
@@ -123,3 +124,101 @@ def test_the_manifest_names_the_kept_files_and_the_warning_their_size(tmp_path, 
     cli(Range, tmp_path, "--start", "5", "--end", "8")
     cli(Range, tmp_path, "--refresh", "--start", "5", "--end", "8")
     assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1"]
+
+
+class Side(Declared):
+    """Writes a second file, one row for each row of the dataset."""
+
+    sidecars = ("side",)
+
+    def fetch(self, cursor):
+        rows, stop = super().fetch(cursor)
+        append_rows("side", [{"of": row["id"]} for row in rows], self._output_dir)
+        return rows, stop
+
+
+def side(path):
+    return [json.loads(line)["of"] for line in path.read_text().splitlines()]
+
+
+def test_a_refresh_of_another_range_keeps_a_copy_of_a_sidecar(tmp_path, caplog):
+    cli(Side, tmp_path)
+    cli(Side, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert side(tmp_path / "side.jsonl") == ["5", "6", "7", "8"]
+    assert side(tmp_path / "side.jsonl.kept-1") == ["1", "2", "3", "4"]
+    assert "side.jsonl.kept-1" in caplog.text
+    assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1", "side.jsonl.kept-1"]
+
+
+def test_a_refresh_of_the_same_range_keeps_no_copy_of_a_sidecar(tmp_path, monkeypatch):
+    cli(Side, tmp_path)
+    monkeypatch.setattr(Side, "gone", (2,))
+    cli(Side, tmp_path, "--refresh")
+
+    assert not list(tmp_path.glob("*.kept-*"))
+
+
+def test_the_manifest_names_no_file_that_the_user_deleted(tmp_path):
+    cli(Side, tmp_path)
+    cli(Side, tmp_path, "--refresh", "--start", "5", "--end", "8")
+    (tmp_path / "side.jsonl.kept-1").unlink()
+
+    cli(Side, tmp_path, "--start", "5", "--end", "8")
+    assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1"]
+
+    (tmp_path / "range.jsonl.kept-1").unlink()
+    cli(Side, tmp_path, "--start", "5", "--end", "8")
+    assert "kept_files" not in manifest(tmp_path)
+
+
+def test_a_sidecar_is_kept_also_when_the_checkpoint_was_moved_away(tmp_path):
+    cli(Side, tmp_path)
+    (tmp_path / "range_checkpoint.json").unlink()  # as the warning suggests
+    cli(Side, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert side(tmp_path / "side.jsonl.kept-1") == ["1", "2", "3", "4"]
+
+
+class Flaky(Range):
+    """No ids, and it can report a failed item."""
+
+    id_field = ""
+    failing = False
+
+    def fetch(self, cursor):
+        if self.failing:
+            self.item_failed(cursor)
+        return super().fetch(cursor)
+
+
+def kept(folder):
+    """The rows of each kept file below *folder*."""
+    return sorted(ids(path) for path in folder.rglob("range.jsonl.kept-*"))
+
+
+def stop_a_refresh_and_damage_its_checkpoint(folder):
+    cli(Flaky, folder)
+    cli(Flaky, folder, "--refresh", "--start", "5", "--end", "8", "--limit", "2")
+    (folder / "range.refresh" / "range_checkpoint.json").write_text("{")
+
+
+def test_a_kept_file_of_the_refresh_folder_replaces_no_kept_file(tmp_path, caplog):
+    stop_a_refresh_and_damage_its_checkpoint(tmp_path)
+    cli(Flaky, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert kept(tmp_path) == [["1", "2", "3", "4"], ["5", "6"]]
+    names = manifest(tmp_path)["kept_files"]
+    assert [ids(tmp_path / name) for name in names] == [["5", "6"], ["1", "2", "3", "4"]]
+    assert f"the old file is now {names[1]} (" in caplog.text
+
+
+def test_a_refresh_that_starts_again_removes_no_kept_file(tmp_path, monkeypatch):
+    stop_a_refresh_and_damage_its_checkpoint(tmp_path)
+    monkeypatch.setattr(Flaky, "failing", True)
+    cli(Flaky, tmp_path, "--refresh", "--start", "5", "--end", "8")
+    monkeypatch.setattr(Flaky, "failing", False)
+    cli(Flaky, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert ["5", "6"] in kept(tmp_path)
+    assert list(tmp_path.glob("range_checkpoint.json.damaged-*"))

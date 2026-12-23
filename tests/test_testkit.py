@@ -746,6 +746,41 @@ def test_an_error_with_an_object_among_its_arguments_passes(site):
     check_failures(raising(site, HoldsAnObject), errors, site, cases=["500"])
 
 
+class HoldsASet(Unavailable):
+    """A set can print in another order after a copy."""
+
+    def __init__(self, message, status=None, retry_after=None, ids=None):
+        super().__init__(message, status, retry_after)
+        if ids is None:
+            ids = set(range(38))
+            for number in range(1, 37):  # one by one: the table stays large
+                ids.discard(number)
+            ids |= {0, 8, 16}
+        self.args = (message, status, retry_after, ids)
+
+
+def test_an_error_with_a_set_among_its_arguments_passes(site):
+    check_failures(raising(site, HoldsASet), errors, site, cases=["500"])
+
+
+@pytest.mark.parametrize("wrap, lost", [
+    (lambda exc: Unavailable(exc), True),
+    (lambda exc: Unavailable(f"get_show 1: {exc}"), False),
+], ids=["the error", "its text"])
+def test_an_error_of_requests_as_the_message(site, wrap, lost):
+    def call():
+        try:
+            return site.session().get("https://api.example.com/shows/1", timeout=1)
+        except requests.ConnectionError as exc:
+            raise wrap(exc) from exc
+
+    if not lost:
+        return check_failures(call, errors, site, cases=["refused"])
+    found = breaks(call, site, cases=["refused"])
+    assert [line.startswith("copy [refused]: Unavailable loses str") for line in found
+            ] == [True]
+
+
 def test_the_copy_rule_can_be_skipped(site):
     check_failures(raising(site, LosesText), errors, site, cases=["500"],
                    skip=("copy",))

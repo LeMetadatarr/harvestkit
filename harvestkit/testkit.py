@@ -441,13 +441,27 @@ def _contract_names(exc: Exception, errors: Any) -> set[str]:
     return set()
 
 
+def _plain(value: Any) -> str:
+    """*value* as text, without memory addresses and the order of a set."""
+    if isinstance(value, (set, frozenset)):
+        return f"set{{{', '.join(sorted(map(_plain, value)))}}}"
+    if isinstance(value, (tuple, list)):
+        return f"{type(value).__name__}({', '.join(map(_plain, value))})"
+    if isinstance(value, dict):
+        return f"dict({', '.join(f'{_plain(k)}: {_plain(v)}' for k, v in value.items())})"
+    return re.sub(r" at 0x[0-9a-f]+", "", repr(value))
+
+
 def _facts(exc: BaseException) -> dict[str, str]:
-    """What a copy of an error must keep, as text without memory addresses."""
-    facts = {"class": type(exc), "str": str(exc), "args": exc.args,
-             "status": getattr(exc, "status", "absent"),
-             "retry_after": getattr(exc, "retry_after", "absent")}
-    return {key: re.sub(r" at 0x[0-9a-f]+", "", repr(value))
-            for key, value in facts.items()}
+    """What a copy of an error must keep."""
+    args = _plain(exc.args)
+    text = re.sub(r" at 0x[0-9a-f]+", "", str(exc))
+    return {"class": _plain(type(exc)),
+            # a set in the arguments can print in another order
+            "str": "".join(sorted(text)) if "set{" in args else text,
+            "args": args,
+            "status": _plain(getattr(exc, "status", "absent")),
+            "retry_after": _plain(getattr(exc, "retry_after", "absent"))}
 
 
 def _copy_breaks(label: str, exc: Exception) -> list[str]:

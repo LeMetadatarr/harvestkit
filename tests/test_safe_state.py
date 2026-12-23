@@ -12,6 +12,7 @@ from pathlib import Path
 import pytest
 
 from harvestkit import engine
+from harvestkit.checkpoint import append_rows
 from harvestkit.engine import Source, register, run_cli
 from harvestkit.publish import publish
 from harvestkit.testkit import check_export
@@ -158,6 +159,33 @@ def test_a_kill_in_a_refresh_leaves_the_old_or_the_new_dataset(
         assert sorted(p.name for p in folder.iterdir()) == [
             "letters.jsonl", *kept, "letters_checkpoint.json", "letters_manifest.json"]
     assert seen == {1, 2}  # kills before and after the replacement
+
+
+class WithSide(Letters):
+    sidecars = ("side",)
+
+    def fetch(self, cursor):
+        rows, following = super().fetch(cursor)
+        append_rows("side", rows, self._output_dir)
+        return rows, following
+
+
+@pytest.mark.parametrize("row_options", [(), None])
+def test_a_kill_in_a_refresh_loses_no_sidecar(tmp_path, row_options):
+    def source(edition):
+        return type("Letters", (WithSide,),
+                    {"edition": edition, "id_field": "id", "row_options": row_options})()
+
+    def refresh(folder):
+        source(2).run(folder, refresh=True)
+
+    # without options the changed rows of the sidecar count as lost: one file stays
+    kept = [] if row_options == () else ["side.jsonl.kept-1"]
+    for folder in each_kill(tmp_path, refresh, before=lambda f: source(1).run(f)):
+        refresh(folder)
+        assert {r["edition"] for r in rows(folder, "side")} == {2}
+        assert sorted(p.name for p in folder.glob("*.kept-*")) == kept
+        assert manifest(folder).get("kept_files", []) == kept
 
 
 def test_a_normal_run_ends_a_replacement_that_was_killed(tmp_path):
