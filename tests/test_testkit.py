@@ -363,6 +363,35 @@ def test_a_secret_in_the_log_of_a_good_reply(site):
         "Q5 [good reply]: the secret is in the log"]
 
 
+def test_a_secret_check_needs_a_good_reply_that_does_not_raise(site):
+    client = KeyInLogAfterSuccess(site.session())
+    with pytest.raises(ValueError, match="set a reply"):
+        check_no_secret(lambda: client.get_show(2), SECRET, site)
+
+
+def test_a_secret_check_needs_a_reply_for_each_url(site):
+    client = NoHitsFor404(site.session())
+    with pytest.raises(ValueError, match="set a reply"):
+        check_no_secret(client.genres, SECRET, site)
+
+
+def test_overlapping_everywhere_blocks_leave_no_patch(site, monkeypatch):
+    patched = [(HTTPAdapter, "send"), (socket.socket, "connect"),
+               (socket, "getaddrinfo")]
+    before = [getattr(*target) for target in patched]
+    for target, value in zip(patched, before):
+        monkeypatch.setattr(*target, value)  # undone if the test fails
+    with FakeSite() as other:
+        first, second = site.everywhere(), other.everywhere()
+        first.__enter__()
+        second.__enter__()
+        first.__exit__(None, None, None)
+        requests.get("https://api.example.com/", timeout=1)
+        second.__exit__(None, None, None)
+    assert len(other.requests) == 1
+    assert [getattr(*target) for target in patched] == before
+
+
 def test_a_secret_in_the_cache_file_of_a_good_reply(site, tmp_path):
     cache = tmp_path / "cache.json"
     client = Client(site.session())
