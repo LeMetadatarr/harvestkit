@@ -76,6 +76,10 @@ default), the checkpoint records no values, or a harvest went on with other
 values. A source that has no such option sets `row_options = ()`. A source
 without an `id_field` compares whole rows, so a changed row counts as lost.
 
+With an `id_field`, only the id counts: a row whose values changed is not lost,
+and its old values are not kept. The same rule covers each other JSONL file that
+the refresh replaces, such as a sidecar. There a whole row counts.
+
 The warning names the kept file and its size, and the manifest lists it in
 `kept_files`. harvestkit deletes no kept file. A source without `row_options`
 keeps one at each refresh in which the catalogue removed a row, so delete the

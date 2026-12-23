@@ -106,8 +106,10 @@ def _write(dataset: str, sources: Dict[str, Dict[str, Any]], output_dir: Path,
     old = read_manifest(dataset, output_dir)
     if kept or old.get("kept_rows"):
         manifest["kept_rows"] = kept or old["kept_rows"]
-    if "kept_files" in old:
-        manifest["kept_files"] = old["kept_files"]
+    kept_files = [name for name in old.get("kept_files", ())
+                  if (output_dir / name).exists()]
+    if kept_files:
+        manifest["kept_files"] = kept_files
     if manifest != old:
         write_atomic(_manifest_path(dataset, output_dir),
                      json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
@@ -264,7 +266,7 @@ def _keep_unknown_rows(dataset: str, id_field: str, feeding: Iterable[str],
 
 def _keys(path: Path, id_field: str) -> set:
     """The id of each row of *path*, or its line when it has none."""
-    with open(path, encoding="utf-8") as fh:
+    with open(path, encoding="utf-8", errors="surrogateescape") as fh:
         return {id_field and _row_id(line, id_field) or line.rstrip("\n")
                 for line in fh if line.strip()}
 
@@ -284,23 +286,29 @@ def _keep_copy(path: Path) -> Path:
     return target
 
 
-def _keep_old_file(dataset: str, id_field: str, feeding: Iterable[str],
-                   output_dir: Path, folder: Path) -> None:
-    """Keep the old file when the new one lacks some of its rows, unless each
-    source collected both with the same options."""
-    old = _jsonl_path(dataset, output_dir)
-    if not old.exists():
-        return
+def _keep_old_files(dataset: str, id_field: str, feeding: Iterable[str],
+                    output_dir: Path, folder: Path) -> list:
+    """Keep each old JSONL file whose new one lacks some of its rows, unless each
+    source collected both with the same options. Returns the names of the copies."""
     new = dict(_checkpoints(dataset, folder, feeding))
     if all(ckpt.get("options") is not None
            and ckpt["options"] == new.get(name, {}).get("options")
            for name, ckpt in _checkpoints(dataset, output_dir, feeding)):
-        return
-    lost = len(_keys(old, id_field) - _keys(_jsonl_path(dataset, folder), id_field))
-    if lost:
-        aside = _keep_copy(old)
-        LOG.warning("%d rows of %s are not in the new dataset; the old file is now "
-                    "%s (%d bytes)", lost, old.name, aside.name, aside.stat().st_size)
+        return []
+    kept = []
+    for path in sorted(folder.rglob("*.jsonl")):
+        old = output_dir / path.relative_to(folder)
+        if not old.exists():
+            continue
+        # The rows of a sidecar have no id of their own: the whole line counts.
+        field = id_field if path == _jsonl_path(dataset, folder) else ""
+        lost = len(_keys(old, field) - _keys(path, field))
+        if lost:
+            aside = _keep_copy(old)
+            kept.append(aside.relative_to(output_dir).as_posix())
+            LOG.warning("%d rows of %s are not in the new file; the old file is now "
+                        "%s (%d bytes)", lost, old.name, aside.name, aside.stat().st_size)
+    return kept
 
 
 def finish_refresh(dataset: str, output_dir: Path, id_field: str,
@@ -321,14 +329,18 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
     if _jsonl_path(dataset, folder).exists():
         _keep_unknown_rows(dataset, id_field, feeding, output_dir, folder,
                            done["sources"])
-        _keep_old_file(dataset, id_field, feeding, output_dir, folder)
-        kept = sorted(p.name for p in output_dir.glob(f"{dataset}.jsonl.kept-*"))
-        if kept:
-            write_atomic(manifest, json.dumps(
-                {**read_manifest(dataset, folder), "kept_files": kept},
-                ensure_ascii=False, indent=2) + "\n")
+    kept = {*done.get("kept_files", ()),
+            *read_manifest(dataset, output_dir).get("kept_files", ()),
+            *_keep_old_files(dataset, id_field, feeding, output_dir, folder),
+            *(p.name for p in output_dir.glob(f"{dataset}.jsonl.kept-*"))}
+    kept = sorted(name for name in kept if (output_dir / name).exists())
+    if kept:
+        write_atomic(manifest, json.dumps(
+            {**read_manifest(dataset, folder), "kept_files": kept},
+            ensure_ascii=False, indent=2) + "\n")
     files = [p for p in sorted(folder.rglob("*"))
              if p.is_file() and p != manifest and p.suffix != ".tmp"]
+    files.sort(key=lambda p: p.name.endswith(_SUFFIX))
     sync(*files, manifest)
     for path in files:
         target = output_dir / path.relative_to(folder)
