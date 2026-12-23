@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.1a2](https://github.com/LeMetadatarr/harvestkit/tree/0.3.1a2) (2026-12-23)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.3.1a1...0.3.1a2)
+
+**Merged pull requests:**
+
+- docs: README, docs index, navigation and agent hints [\#22](https://github.com/LeMetadatarr/harvestkit/pull/22) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.3.1a1](https://github.com/LeMetadatarr/harvestkit/tree/0.3.1a1) (2026-12-23)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.3.0a1...0.3.1a1)
