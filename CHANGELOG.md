@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.3.2a1](https://github.com/LeMetadatarr/harvestkit/tree/0.3.2a1) (2026-12-23)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.3.1a2...0.3.2a1)
+
+**Merged pull requests:**
+
+- fix: keep the accept\_gap of a source on the command line [\#26](https://github.com/LeMetadatarr/harvestkit/pull/26) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.3.1a2](https://github.com/LeMetadatarr/harvestkit/tree/0.3.1a2) (2026-12-23)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.3.1a1...0.3.1a2)

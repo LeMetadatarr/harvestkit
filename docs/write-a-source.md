@@ -75,7 +75,7 @@ if __name__ == "__main__":
     run_cli(Shows)
 ```
 
-With the lines above in `shows.py`, run `python shows.py --output out --limit 1000`. harvestkit registers no source, so `harvestkit --list` prints nothing on its own. A program that imports several sources calls `harvestkit.__main__.main(["shows", "--output", "out"])` to run one by its name.
+With the `Shows` class of the [README](../README.md) and the lines above in `shows.py`, run `python shows.py --output out --limit 1000`. harvestkit registers no source, so `harvestkit --list` prints nothing on its own. A program that imports several sources calls `harvestkit.__main__.main(["shows", "--output", "out"])` to run one by its name.
 
 | Option | Effect |
 | :--- | :--- |
