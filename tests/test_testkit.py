@@ -1,6 +1,7 @@
 """The test kit, against one good client and one bad client for each break."""
 from __future__ import annotations
 
+import json
 import logging
 import socket
 import urllib.request
@@ -8,8 +9,10 @@ from types import SimpleNamespace
 
 import pytest
 import requests
+from requests.adapters import HTTPAdapter
+from urllib3.util import Retry
 
-from harvestkit import Source
+from harvestkit import Source, engine
 from harvestkit.testkit import (
     CASES,
     FakeSite,
@@ -304,15 +307,111 @@ def test_secret_in_a_file_or_in_captured_text(site, tmp_path):
         f"Q5: the secret is in the file {cache}"]
 
 
-@pytest.mark.parametrize("call, expected", [
+@pytest.mark.parametrize("answer, expected", [
     (lambda: None, "R2 [empty]: returned None instead of an empty list"),
     (lambda: [SHOW], "R2 [empty]: returned [{'id': 1, 'name': 'Severance'}]"),
     (lambda: {}["hits"], "R1 [empty]: raised KeyError for an empty result"),
 ])
-def test_bad_empty_results(site, call, expected):
+def test_bad_empty_results(site, answer, expected):
+    def call():
+        site.session().get("https://api.example.com/search")
+        return answer()
+
     with pytest.raises(AssertionError) as caught:
         check_empty(call, site)
     assert expected in str(caught.value)
+
+
+@pytest.mark.parametrize("check", [
+    lambda call, site: check_no_secret(call, SECRET, site),
+    check_empty,
+])
+def test_a_secret_or_empty_check_needs_a_request(site, check):
+    client = Client(site.session())
+    with pytest.raises(ValueError, match="sent no request"):
+        check(lambda: client.get_sho(1), site)
+
+
+class NoHitsFor404(Client):
+    def genres(self):
+        try:
+            return self._json("/genres", "genres")
+        except NotFound:
+            return []
+
+
+def test_an_empty_list_needs_a_reply(site):
+    client = NoHitsFor404(site.session())
+    with pytest.raises(ValueError, match="no reply is set for .*/genres"):
+        check_empty(client.genres, site)
+    site.reply("/genres", "none", status=404)
+    check_empty(client.genres, site)
+
+
+class KeyInLogAfterSuccess(Client):
+    def get_show(self, number):
+        show = super().get_show(number)
+        LOG.debug("loaded with key %s", self.key)
+        return show
+
+
+def test_a_secret_in_the_log_of_a_good_reply(site):
+    client = KeyInLogAfterSuccess(site.session())
+    with pytest.raises(AssertionError) as caught:
+        check_no_secret(lambda: client.get_show(1), SECRET, site)
+    assert str(caught.value).split("\n")[1:] == [
+        "Q5 [good reply]: the secret is in the log"]
+
+
+def test_a_secret_in_the_cache_file_of_a_good_reply(site, tmp_path):
+    cache = tmp_path / "cache.json"
+    client = Client(site.session())
+
+    def call():
+        client.get_show(1)
+        cache.write_text(client.key)
+
+    with pytest.raises(AssertionError) as caught:
+        check_no_secret(call, SECRET, site, files=(cache,))
+    assert str(caught.value).split("\n")[1:] == [
+        f"Q5: the secret is in the file {cache}"]
+
+
+def test_everywhere_runs_the_retries_of_the_client(site):
+    with site.everywhere():
+        client = Client()
+        client.session.mount("https://", HTTPAdapter(max_retries=Retry(
+            3, backoff_factor=1, status_forcelist=[500, 503])))
+        found = breaks(lambda: client.get_show(1), site, cases=["503"])
+    assert found[-1].startswith("Q1 [503]: took ")
+
+
+def test_everywhere_runs_the_adapter_of_the_client(site, tmp_path):
+    dump = tmp_path / "request.txt"
+
+    class Dumps(HTTPAdapter):
+        def send(self, request, **kwargs):
+            dump.write_text(f"{request.url} {request.headers['X-Key']}")
+            return super().send(request, **kwargs)
+
+    send = HTTPAdapter.send
+    with site.everywhere():
+        client = Client()
+        client.session.mount("https://", Dumps())
+        with pytest.raises(AssertionError, match="in the file"):
+            check_no_secret(lambda: client.get_show(1), SECRET, site, files=(dump,))
+    assert dump.read_text().startswith("https://api.example.com/shows/1 ")
+    assert HTTPAdapter.send is send
+
+
+def test_everywhere_keeps_cookies_in_the_session_of_the_client(site):
+    site.reply("/shows/1", SHOW, headers={"Set-Cookie": "token=a1"})
+    with site.everywhere():
+        session = requests.Session()
+        session.get("https://api.example.com/shows/1")
+        session.get("https://api.example.com/shows/1")
+    assert session.cookies.get("token") == "a1"
+    assert site.requests[-1].headers["Cookie"] == "token=a1"
 
 
 def test_requests_and_replies(site):
@@ -397,6 +496,24 @@ def test_a_call_with_one_page_is_not_a_listing(site):
         check_search_stops(lambda: Client(site.session()).get_show(1), errors, site)
 
 
+class Cached(Paged):
+    def __init__(self, session):
+        super().__init__(session)
+        self.cache = {}
+
+    def _json(self, path, what):
+        if path not in self.cache:
+            self.cache[path] = super()._json(path, what)
+        return self.cache[path]
+
+
+def test_a_listing_needs_a_new_client_in_each_call(site):
+    two_pages(site)
+    client = Cached(site.session())
+    with pytest.raises(ValueError, match="new client in each call"):
+        check_search_stops(client.all_shows, errors, site)
+
+
 class TakesHalf(Client):
     def _json(self, path, what):
         reply = self._send(path, what)
@@ -467,6 +584,27 @@ def test_a_source_with_its_own_resume_state_loses_rows(tmp_path):
         check_export(OwnState, tmp_path, ROWS)
     assert ("X2 [stop before append_rows 1]: 2 rows lost, 0 rows twice or unexpected"
             in str(caught.value).split("\n"))
+
+
+class OwnWriter(Pages):
+    """Writes its file itself, so the check has no write to stop at."""
+
+    def run(self, output_dir=None, *, limit=0):
+        output_dir.mkdir(parents=True, exist_ok=True)
+        (output_dir / "pages.jsonl").write_text(
+            "".join(json.dumps(row) + "\n" for row in ROWS))
+        return len(ROWS)
+
+
+class NoSaves(Pages):
+    def run(self, output_dir=None, *, limit=0):
+        return engine.append_rows("pages", ROWS, output_dir)
+
+
+@pytest.mark.parametrize("source", [OwnWriter, NoSaves])
+def test_an_export_with_no_write_to_stop_is_an_error(tmp_path, source):
+    with pytest.raises(ValueError, match="no stop"):
+        check_export(source, tmp_path, ROWS)
 
 
 class SecretCursor(Pages):
