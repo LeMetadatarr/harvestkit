@@ -54,7 +54,7 @@ they are, so its retries, cache and rate limit run too.
 | :--- | :---------- | :---------------- |
 | `refused` | refuses the connection | `Unavailable` |
 | `time limit` | does not answer in time | `Unavailable` |
-| `429` | answers 429 with `Retry-After: 30` | `Unavailable` |
+| `429` | answers 429 with `Retry-After: 120` | `Unavailable` |
 | `500` | answers 500 | `Unavailable` |
 | `503` | answers 503 | `Unavailable` |
 | `block 200` | sends a block page with status 200 | `Unavailable` |
@@ -67,6 +67,11 @@ they are, so its retries, cache and rate limit run too.
 | `json null` | sends `null` | `UnreadableReply` |
 | `json object` | sends an object without the expected fields | `UnreadableReply` |
 | `404` | answers 404 | `NotFound` |
+
+The `429` case tests that the client raises, not that it waits: 120 seconds is
+longer than a client may wait. The check takes the nearest contract class of an
+error. So an `AccessDenied` that is a subclass of `Unavailable` does not pass
+where `Unavailable` is due.
 
 If the good reply of a path is JSON, an error status also has a JSON body.
 

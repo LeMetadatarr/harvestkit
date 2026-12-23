@@ -8,6 +8,7 @@ import threading
 import time
 import urllib.request
 from types import SimpleNamespace
+from unittest import mock
 
 import pytest
 import requests
@@ -205,7 +206,85 @@ class NoRetryAfter(Client):
 def test_ignores_retry_after(site):
     client = NoRetryAfter(site.session())
     assert breaks(lambda: client.get_show(1), site) == [
-        "E4 [429]: retry_after is None, not 30.0"]
+        "E4 [429]: retry_after is None, not 120.0"]
+
+
+class Refused(Unavailable):
+    """An AccessDenied that is a kind of Unavailable, as E6 permits."""
+
+
+class RateLimited(Unavailable):
+    pass
+
+
+class RaisesSubclass(Client):
+    kind = Refused
+
+    def get_show(self, number):
+        try:
+            return super().get_show(number)
+        except Unavailable as exc:
+            raise self.kind(f"get_show {number}", exc.status, exc.retry_after) from exc.__cause__
+
+
+def test_a_subclass_that_is_another_contract_class_is_the_wrong_class(site):
+    refined = SimpleNamespace(**{**vars(errors), "AccessDenied": Refused})
+    client = RaisesSubclass(site.session())
+    with pytest.raises(AssertionError) as caught:
+        check_failures(lambda: client.get_show(1), refined, site,
+                       cases=["429", "500", "block 403"])
+    assert str(caught.value).split("\n")[1:] == [
+        f"E1 [{case}]: raised Refused instead of Unavailable: 'get_show 1'"
+        for case in ("429", "500", "block 403")]
+
+
+def test_a_subclass_of_the_due_class_passes(site):
+    client = RaisesSubclass(site.session())
+    client.kind = RateLimited
+    check_failures(lambda: client.get_show(1), errors, site,
+                   cases=["429", "500", "block 403"])
+
+
+class OldAndNew(Unavailable, requests.ConnectionError):
+    """A contract class that still is what a caller caught before (E6)."""
+
+
+class NoCauseE6(Client):
+    def _send(self, path, what):
+        try:
+            return super()._send(path, what)
+        except Unavailable:
+            raise OldAndNew(what) from None
+
+
+def test_no_cause_of_a_class_that_is_also_a_requests_error(site):
+    client = NoCauseE6(site.session())
+    assert breaks(lambda: client.get_show(1), site, cases=["refused"]) == [
+        "E1 [refused]: OldAndNew has no __cause__"]
+
+
+def test_an_interrupted_enter_leaves_the_next_block_working(site, monkeypatch):
+    real = mock.patch.object
+
+    class Interrupted:
+        def start(self):
+            raise KeyboardInterrupt
+
+    def patch_object(target, name, new):
+        return Interrupted() if name == "connect" else real(target, name, new)
+
+    send = HTTPAdapter.send
+    monkeypatch.setattr(HTTPAdapter, "send", send)  # undone if the test fails
+    monkeypatch.setattr(testkit, "_SITES", [])
+    monkeypatch.setattr(testkit, "_PATCHES", [])
+    with monkeypatch.context() as broken:
+        broken.setattr(mock.patch, "object", patch_object)
+        with pytest.raises(KeyboardInterrupt), site.everywhere():
+            pass
+    assert HTTPAdapter.send is send
+    with site.everywhere():
+        assert HTTPAdapter.send is not send
+    assert HTTPAdapter.send is send
 
 
 def test_no_status_attribute(site):
