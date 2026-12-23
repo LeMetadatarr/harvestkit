@@ -14,6 +14,7 @@ A run continues from the checkpoint. This page tells what happens after a stop, 
 `--refresh`, or `run(refresh=True)`, collects all again in the folder `{name}.refresh`. The dataset stays as it is until the collection is complete. Then its files replace the old ones.
 
 ```python
+# squares.py
 from pathlib import Path
 from harvestkit import Source, read_manifest
 

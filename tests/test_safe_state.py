@@ -640,7 +640,7 @@ def test_a_block_page_is_not_the_end(tmp_path, monkeypatch, selector, pages):
 # --- the documentation ------------------------------------------------------------
 
 def test_the_example_of_the_documentation_runs(tmp_path, monkeypatch, capsys):
-    text = (Path(__file__).parents[1] / "docs" / "dataset.md").read_text(encoding="utf-8")
+    text = (Path(__file__).parents[1] / "docs" / "run.md").read_text(encoding="utf-8")
     [example] = re.findall(r"```python\n(# squares\.py\n.*?)```", text, re.S)
     [output] = re.findall(r"```text\n(.*?)```", text, re.S)
     monkeypatch.chdir(tmp_path)
