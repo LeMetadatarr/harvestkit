@@ -1,0 +1,77 @@
+# Run a harvest
+<!-- agent-hint
+covers: resume, crash repair, gaps, damaged files, refresh
+source: harvestkit/engine.py, harvestkit/checkpoint.py, harvestkit/manifest.py
+generated: no
+verify: python ../.github/scripts/check_examples.py
+see: dataset.md
+-->
+
+A run continues from the checkpoint. This page tells what happens after a stop, and how to collect all again.
+
+## Refresh
+
+`--refresh`, or `run(refresh=True)`, collects all again in the folder `{name}.refresh`. The dataset stays as it is until the collection is complete. Then its files replace the old ones.
+
+```python
+# squares.py
+from pathlib import Path
+from harvestkit import Source, read_manifest
+
+
+class Squares(Source):
+    name = "squares"
+    default_delay = 0  # this source sends no request
+    power = 2
+
+    def fetch(self, cursor):
+        rows = [{"n": n, "value": n ** self.power} for n in range(cursor, cursor + 2)]
+        return rows, cursor + 2 if cursor < 4 else None
+
+
+folder = Path("datasets")
+Squares().run(folder, limit=2)
+print(read_manifest("squares", folder)["state"])
+Squares().run(folder)
+print(read_manifest("squares", folder)["state"])
+
+cubes = Squares()
+cubes.power = 3
+cubes.run(folder, refresh=True, limit=2)
+print((folder / "squares.jsonl").read_text().splitlines()[2])
+cubes.run(folder, refresh=True)
+print((folder / "squares.jsonl").read_text().splitlines()[2])
+```
+
+```text
+partial
+complete
+{"n": 2, "value": 4}
+{"n": 2, "value": 8}
+```
+
+- When a refresh stops, the next `--refresh` continues it. A run without the option goes on with the old dataset.
+- A dataset with several sources is replaced when each of them was refreshed. Otherwise the refresh waits for it.
+- A refresh that ends with failed items, or with no rows, does not replace the dataset. Its files stay in the folder, and the next `--refresh` starts again.
+- The files that a source keeps in `self._output_dir` are collected again, and an old file that the refresh does not write stays.
+- For a source that was renamed or removed, rename its file `{source}_checkpoint.json`, in the dataset folder and in `{name}.refresh`, for example to `{source}_checkpoint.json.removed`.
+- A refresh replaces the rows of its sources. A row that the catalogue no longer has is gone, and no copy of the old file stays. Copy the file first if you need it.
+- The exception is a dataset with rows that no checkpoint accounts for, such as those of a removed source or of a harvest by an older version. With an `id_field`, the old rows that the refresh did not collect are then added, and the manifest counts them in `kept_rows`. Without an `id_field`, or when an old row with an empty one was not collected again, the old file stays as `{name}.jsonl.kept-1`, or the next free number.
+- `--refresh` also works for a source with its own `run()`, when that `run()` uses the harvest of the engine. Another one ends with a message, and the dataset is unchanged.
+
+## Resume
+
+A run of a complete harvest fetches nothing and logs a warning. To harvest again, use `--refresh`, or move away the files that the warning names.
+
+A crash can stop a run while it writes. The next run cuts off a part of a row at the end of the dataset file and fetches its page again. This cut never removes a whole row. Deduplication drops the repeated rows. For a source without an `id_field`, the checkpoint records where the page starts, and the run cuts off the copy of the page. A page that the site changed in the meantime stays two times.
+
+The checkpoint and the manifest are each replaced in one step. A run flushes its writes to the operating system, so a killed process loses nothing. It puts the files on the disk at its end, and before a refresh replaces a dataset.
+
+## Lost and damaged files
+
+A dataset that holds fewer rows or bytes than its checkpoint records stops the run with `MissingDataError`, also after a complete harvest. To start again, move away the dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`. In Python, set `accept_gap = True` on the source and call `run()`. The command line takes the value of the option, so the attribute has no effect there.
+
+A damaged checkpoint or manifest does not stop a run. The file is renamed to `<file>.damaged-1`, with a warning. For a damaged checkpoint the source starts again from its first page and drops the rows that the dataset has. When the rows cannot be told apart by id, the dataset is renamed to `{name}.jsonl.kept-1` and is collected again. A damaged manifest is written again from the checkpoints. No row is deleted.
+
+---
+[← Prev](write-a-source.md) · [Home](index.md) · [Next →](dataset.md)
