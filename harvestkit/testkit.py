@@ -46,7 +46,8 @@ _BLOCK_HEADERS = {"Server": "cloudflare", "cf-mitigated": "challenge"}
 _OTHER = "<html><head><title>Welcome</title></head><body><p>Hello</p></body></html>"
 _JSON = {"Content-Type": "application/json"}
 
-#: "refused", "time limit" and "cut body" have no status and no body of their own.
+#: "refused", "time limit", "cut body" and "half body" have no body of their own.
+#: An error "A|B" allows either class.
 CASES: dict[str, Case] = {
     "refused": Case("Unavailable"),
     "time limit": Case("Unavailable"),
@@ -56,13 +57,18 @@ CASES: dict[str, Case] = {
     "block 200": Case("Unavailable", 200, _BLOCK, _BLOCK_HEADERS),
     "block 403": Case("Unavailable", 403, _BLOCK, _BLOCK_HEADERS),
     "cut body": Case("Unavailable"),
+    "half body": Case("UnreadableReply|Unavailable"),
     "401": Case("AccessDenied", 401, "Unauthorized"),
     "other layout": Case("UnreadableReply", 200, _OTHER),
     "json list": Case("UnreadableReply", 200, '["unexpected"]', _JSON),
     "json null": Case("UnreadableReply", 200, "null", _JSON),
+    "json object": Case("UnreadableReply", 200, '{"unexpected": true}', _JSON),
     "404": Case("NotFound", 404, "Not Found"),
 }
 _TRANSPORT = ("refused", "time limit", "cut body")
+#: Cases that send the good reply, or a part of it.
+_OWN_BODY = (*_TRANSPORT, "half body")
+_RULES = ("R1", "R3", "E1", "E4", "Q1")
 
 
 class Received(NamedTuple):
@@ -116,7 +122,10 @@ class FakeSite:
 
     def reply(self, path_or_regex: str, body: Any, status: int = 200,
               headers: Mapping[str, str] | None = None) -> None:
-        """Set the good reply for a URL path. The newest match wins."""
+        """Set the good reply for a URL path, with or without its query.
+
+        The newest match wins.
+        """
         kind = "text/html; charset=utf-8"
         if isinstance(body, str):
             body = body.encode()
@@ -226,20 +235,30 @@ class _Handler(BaseHTTPRequestHandler):
         case = self.headers.get("X-Testkit-Case")
         if case == "time limit":
             site._closing.wait(site.allowed + 0.3)
-        path = urlsplit(self.path).path
+        targets = (urlsplit(self.path).path, self.path)
         status, headers, body = next(
             (reply for pattern, *reply in site._replies
-             if pattern == path or re.fullmatch(pattern, path)),
+             if pattern in targets
+             or any(re.fullmatch(pattern, target) for target in targets)),
             (404, {}, b"Not Found"))
-        if case and case not in _TRANSPORT:
+        if case and case not in _OWN_BODY:
             failure = CASES[case]
+            json_service = headers.get("Content-Type") == _JSON["Content-Type"]
             status, headers = failure.status, failure.headers
             body = failure.body.encode()
+            # A JSON service sends its errors as JSON too.
+            if json_service and status >= 400 and failure.body != _BLOCK:
+                headers = {**headers, **_JSON}
+                body = json.dumps({"error": failure.body}).encode()
         self.send_response(status)
         for name, value in headers.items():
             self.send_header(name, value)
-        missing = 100 if case == "cut body" else 0
-        self.send_header("Content-Length", str(len(body) + missing))
+        # With no length, the closed connection is the end of the body.
+        if case == "half body":
+            body = body[:len(body) // 2]
+        else:
+            missing = 100 if case == "cut body" else 0
+            self.send_header("Content-Length", str(len(body) + missing))
         self.end_headers()
         if self.command != "HEAD":
             self.wfile.write(body)
@@ -261,52 +280,119 @@ def check_failures(call: Callable[[], Any], errors: Any, site: FakeSite, *,
                    cases: list[str] | None = None, skip: tuple = ()) -> None:
     """Run *call* once for each failure case and list every break.
 
-    *errors* is the errors module of the client. Skip "404" for a call that is
-    not a ``get_*``.
+    *errors* is the errors module of the client. *skip* holds case names and
+    rule IDs. Skip "404" for a call that is not a ``get_*``.
     """
-    names = list(CASES) if cases is None else list(cases)
-    unknown = set(skip) - set(CASES)
-    if unknown:
-        raise KeyError(f"unknown case: {unknown}")
     breaks = []
-    for name in (n for n in names if n not in skip):
+    for name in _names(CASES if cases is None else cases, skip):
         site.fail(name)
-        start = time.monotonic()
+        start, sent = time.monotonic(), len(site.requests)
         try:
             result = _result(call)
         except Exception as exc:
-            breaks += _wrong_error(name, exc, errors)
+            _need_request(site, sent, exc)
+            breaks += _wrong_error(name, name, exc, errors)
         else:
+            _need_request(site, sent, result)
+            if name == "time limit":
+                breaks.append(_no_time_out(name, reprlib.repr(result), site))
+                continue
             breaks.append(f"R1 [{name}]: returned {reprlib.repr(result)} "
-                          f"instead of raising {CASES[name].error}")
+                          f"instead of raising {_due(name)}")
         finally:
             site.ok()
         took = time.monotonic() - start
         if took > site.allowed:
-            breaks.append(f"Q1 [{name}]: took {took:.1f} s, "
-                          f"the time limit is {site.time_limit} s")
-    _report(breaks)
+            breaks.append(f"Q1 [{name}]: took {took:.1f} s. Give the client "
+                          f"site.time_limit ({site.time_limit} s), and do not "
+                          "wait or retry past it")
+    _report([b for b in breaks if b.split()[0] not in skip])
 
 
-def _wrong_error(name: str, exc: Exception, errors: Any) -> list[str]:
-    case = CASES[name]
-    if not isinstance(exc, getattr(errors, case.error)):
-        return [f"E1 [{name}]: raised {type(exc).__name__} instead of {case.error}"]
+def check_search_stops(call: Callable[[], Any], errors: Any, site: FakeSite, *,
+                       cases: list[str] | None = None, skip: tuple = ()) -> None:
+    """Fail each request of a listing after the first, and expect an error.
+
+    *call* reads several pages. The default cases are all but "404".
+    """
+    site.ok()
+    seen = len(site.requests)
+    whole = _result(call)
+    count = len(site.requests) - seen
+    if count < 2:
+        raise ValueError(f"the call sent {count} request(s): set replies that "
+                         "make it read a second page")
     breaks = []
+    for name in _names([n for n in CASES if n != "404"] if cases is None else cases,
+                       skip):
+        for after in range(1, count):
+            label = f"{name} after {after}"
+            site.fail(name, after)
+            try:
+                result = _result(call)
+            except Exception as exc:
+                breaks += _wrong_error(name, label, exc, errors)
+            else:
+                got = (f"{len(result)} of {len(whole)} items"
+                       if isinstance(result, list) else reprlib.repr(result))
+                breaks.append(_no_time_out(label, got, site) if name == "time limit"
+                              else f"R3 [{label}]: returned {got} "
+                                   f"instead of raising {_due(name)}")
+            finally:
+                site.ok()
+    _report([b for b in breaks if b.split()[0] not in skip])
+
+
+def _need_request(site: FakeSite, sent: int, outcome: Any) -> None:
+    """A call that sends nothing tests nothing, whatever rules it skips."""
+    if len(site.requests) == sent:
+        raise ValueError(
+            f"the call sent no request to the site, and gave {outcome!r}: make "
+            "a new client in each call, with site.session()")
+
+
+def _no_time_out(label: str, got: str, site: FakeSite) -> str:
+    return (f"Q1 [{label}]: did not time out, and returned {got}. Give the "
+            f"client site.time_limit ({site.time_limit} s)")
+
+
+def _names(cases: Any, skip: tuple) -> list[str]:
+    unknown = set(skip) - set(CASES) - set(_RULES)
+    if unknown:
+        raise KeyError(f"unknown case or rule: {unknown}")
+    return [name for name in cases if name not in skip]
+
+
+def _due(name: str) -> str:
+    return CASES[name].error.replace("|", " or ")
+
+
+def _wrong_error(name: str, label: str, exc: Exception, errors: Any) -> list[str]:
+    case = CASES[name]
+    due = case.error.split("|")
+    raised = type(exc).__name__
+    if not isinstance(exc, tuple(getattr(errors, n) for n in due)):
+        text = engine.redact(str(exc))[:120]
+        return [f"E1 [{label}]: raised {raised} instead of {_due(name)}: {text!r}"]
+    breaks = []
+    # An error of requests that reaches the caller is the reason itself.
+    wrapped = not isinstance(exc, requests.RequestException)
     from_requests = isinstance(exc.__context__, requests.RequestException)
-    if exc.__cause__ is None and (name in _TRANSPORT or from_requests):
-        breaks.append(f"E1 [{name}]: {case.error} has no __cause__")
-    if case.error != "Unavailable":
+    if wrapped and exc.__cause__ is None and (name in _TRANSPORT or from_requests):
+        breaks.append(f"E1 [{label}]: {raised} has no __cause__")
+    if "Unavailable" not in due or not isinstance(exc, errors.Unavailable):
         return breaks
     expected = {"status": case.status,
                 "retry_after": float(case.headers["Retry-After"])
                 if "Retry-After" in case.headers else None}
     for attribute, value in expected.items():
         if not hasattr(exc, attribute):
-            breaks.append(f"E4 [{name}]: Unavailable has no {attribute}")
-        # The status of a cut body can be that of its headers, or None.
-        elif name != "cut body" and getattr(exc, attribute) != value:
-            breaks.append(f"E4 [{name}]: {attribute} is "
+            breaks.append(f"E4 [{label}]: {raised} has no {attribute}")
+        # The status of a part of a body can be that of its headers, or None.
+        elif name in ("cut body", "half body") and attribute == "status":
+            continue
+        elif getattr(exc, attribute) != value:
+            breaks.append(f"E4 [{label}]: {attribute} is "
                           f"{getattr(exc, attribute)!r}, not {value!r}")
     return breaks
 

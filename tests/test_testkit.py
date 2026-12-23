@@ -18,6 +18,7 @@ from harvestkit.testkit import (
     check_export,
     check_failures,
     check_no_secret,
+    check_search_stops,
 )
 
 LOG = logging.getLogger("showclient")
@@ -151,7 +152,7 @@ class WrongClass(Client):
 def test_wrong_class(site):
     client = WrongClass(site.session())
     assert breaks(lambda: client.get_show(1), site) == [
-        "E1 [503]: raised UnreadableReply instead of Unavailable"]
+        "E1 [503]: raised UnreadableReply instead of Unavailable: 'get_show'"]
 
 
 class NoCause(Client):
@@ -207,19 +208,21 @@ def test_no_status_attribute(site):
         pass
 
     def call():
+        site.session().get("https://api.example.com/shows/1")
         raise Bare("get_show 1")
 
     with pytest.raises(AssertionError) as caught:
         check_failures(call, SimpleNamespace(Unavailable=Bare), site, cases=["500"])
-    assert "E4 [500]: Unavailable has no status" in str(caught.value)
-    assert "E4 [500]: Unavailable has no retry_after" in str(caught.value)
+    assert "E4 [500]: Bare has no status" in str(caught.value)
+    assert "E4 [500]: Bare has no retry_after" in str(caught.value)
 
 
 def test_no_time_limit(site):
     client = Client(site.session(), timeout=None)
     found = breaks(lambda: client.get_show(1), site, cases=["time limit"])
-    assert found[0].startswith("R1 [time limit]: returned namespace(")
-    assert found[1].startswith("Q1 [time limit]: took 1.")
+    assert len(found) == 1
+    assert found[0].startswith(
+        "Q1 [time limit]: did not time out, and returned namespace(")
 
 
 class CutBody(Client):
@@ -331,7 +334,7 @@ def test_an_unknown_case_is_an_error(site):
         site.fail("502")
     with pytest.raises(KeyError):
         check_failures(lambda: None, errors, site, skip=("40",))
-    assert len(CASES) == 13
+    assert len(CASES) == 15
 
 
 def test_everywhere_takes_over_sessions_and_refuses_the_network(site):
@@ -345,6 +348,88 @@ def test_everywhere_takes_over_sessions_and_refuses_the_network(site):
         with pytest.raises(RealNetworkRefused), socket.socket() as sock:
             sock.connect(("192.0.2.1", 80))
     assert (requests.Session.send, socket.socket.connect) == (send, connect)
+
+
+class Paged(Client):
+    """Reads pages until one says that no other page follows."""
+
+    def all_shows(self):
+        found, page = [], 1
+        while page:
+            data = self._json(f"/pages?n={page}", "all_shows")
+            if not isinstance(data, dict) or "shows" not in data:
+                raise UnreadableReply("all_shows")
+            found += data["shows"]
+            page = data["next"]
+        return found
+
+
+class StopsQuietly(Paged):
+    def all_shows(self):
+        found = self._json("/pages?n=1", "all_shows")["shows"]
+        try:
+            return found + self._json("/pages?n=2", "all_shows")["shows"]
+        except (Unavailable, UnreadableReply):
+            return found
+
+
+def two_pages(site):
+    site.reply("/pages?n=1", {"shows": [1, 2], "next": 2})
+    site.reply("/pages?n=2", {"shows": [3, 4], "next": None})
+
+
+def test_a_listing_that_raises_on_a_later_page(site):
+    two_pages(site)
+    check_search_stops(Paged(site.session()).all_shows, errors, site)
+
+
+def test_a_listing_that_is_cut_short(site):
+    two_pages(site)
+    with pytest.raises(AssertionError) as caught:
+        check_search_stops(StopsQuietly(site.session()).all_shows, errors, site,
+                           cases=["500"])
+    assert str(caught.value).split("\n")[1:] == [
+        "R3 [500 after 1]: returned 2 of 4 items instead of raising Unavailable"]
+
+
+def test_a_call_with_one_page_is_not_a_listing(site):
+    with pytest.raises(ValueError, match="sent 1 request"):
+        check_search_stops(lambda: Client(site.session()).get_show(1), errors, site)
+
+
+class TakesHalf(Client):
+    def _json(self, path, what):
+        reply = self._send(path, what)
+        try:
+            return reply.json()
+        except ValueError:
+            return {"name": reply.text}
+
+
+def test_half_a_body_is_an_error(site):
+    client = TakesHalf(site.session())
+    found = breaks(lambda: client.get_show(1), site, cases=["half body"])
+    assert found[0].startswith("R1 [half body]: returned namespace(")
+    assert found[0].endswith("instead of raising UnreadableReply or Unavailable")
+
+
+def test_a_call_that_sends_nothing_is_an_error(site):
+    with pytest.raises(ValueError, match="sent no request"):
+        check_failures(lambda: {}["client"], errors, site, skip=("E1",))
+
+
+def test_a_json_service_fails_with_a_json_body(site):
+    session = site.session()
+    site.fail("500")
+    assert session.get("https://api.example.com/search").json() == {
+        "error": "Internal Server Error"}
+    site.fail("block 403")
+    assert "Just a moment" in session.get("https://api.example.com/search").text
+
+
+def test_a_rule_can_be_skipped(site):
+    client = NoRetryAfter(site.session())
+    check_failures(lambda: client.get_show(1), errors, site, skip=("E4",))
 
 
 ROWS = [{"id": str(n)} for n in range(6)]
