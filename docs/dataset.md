@@ -31,6 +31,12 @@ run with an error, also after a complete harvest. To start again, delete the
 dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`, or
 set `accept_gap = True` on the source.
 
+The checkpoint and the log hold no credential of a URL cursor: userinfo,
+token-like path segments and secret parameters are left out, and the checkpoint
+names them in `omitted`. A source that needs them at a resume adds them in
+`restore_cursor()`; by default the run stops with `MissingParameterError`. Set
+`private_url` when a key in the path does not look random.
+
 ## Dataset format
 
 Files are line-delimited JSON (JSONL). UTF-8 encoding. One row per upstream

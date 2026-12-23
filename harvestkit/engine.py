@@ -34,7 +34,7 @@ import re
 from abc import ABC, abstractmethod
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
-from urllib.parse import unquote, unquote_plus
+from urllib.parse import quote, unquote, unquote_plus
 
 from harvestkit.checkpoint import (
     Throttle,
@@ -88,6 +88,14 @@ def _random_token(text: str) -> bool:
                 and re.search("[0-9]", text))
 
 
+# what comes before "key" when the key is a position in a listing
+_PAGING_KEYS = frozenset("""sort order group partition start last next end first prev previous
+page cursor after before from to range row continuation resume scroll sync primary""".split())
+# userinfo, also in a URL without a scheme
+_USERINFO = r"(://|(?<![\w/:])//)[^/?#\s'\"]+@"
+# how deep a URL inside a parameter of a URL is read
+_DEPTH = 3
+_DECODINGS = 8
 # parameters that name a position in a listing, not a credential
 _PAGING = frozenset({"page", "next", "continuation", "cursor", "scroll", "resume", "sync"})
 # names that say "secret"; the other secret words only may mean one
@@ -113,6 +121,8 @@ def _says_secret(name: str) -> bool:
 
 def _mask_path(url: str, private: bool) -> str:
     """*url* (no query) with the credentials of its path masked."""
+    if url.startswith("//"):
+        return _mask_path("h:" + url, private)[2:]
     if url.startswith("/"):
         return _mask_path("h://h" + url, private)[5:]
     if private:
@@ -121,15 +131,35 @@ def _mask_path(url: str, private: bool) -> str:
                   lambda m: "***" if _random_token(unquote(m[0])) else m[0], url)
 
 
-def redact(text: str, private: bool = False) -> str:
+def _inner_url(value: str) -> Optional[str]:
+    """The URL or query string that a parameter value holds, decoded; ``""``
+    for a value that is encoded too many times to be read."""
+    decoded = value
+    for _ in range(_DECODINGS):
+        once = unquote_plus(decoded)
+        if once == decoded:
+            break
+        decoded = once
+    else:
+        return ""
+    if "://" in decoded or decoded.startswith(("/", "?")):
+        return decoded
+    return "?" + decoded if decoded != value and "=" in decoded else None
+
+
+def redact(text: str, private: bool = False, depth: int = 0) -> str:
     """*text* with the credentials of the URLs in it masked: userinfo, secret
     parameters and token-like path segments. *private* masks all that follows
     the host."""
     def param(m: re.Match) -> str:
         secret = _secret_name(unquote_plus(m[2])) or _random_token(m[3])
+        inner = _inner_url(m[3])
+        if inner is not None:
+            secret = (secret or not inner or depth >= _DEPTH
+                      or redact(inner, False, depth + 1) != inner)
         return f"{m[1]}{m[2]}=***" if secret and m[3] else m[0]
 
-    text = re.sub(r"(://)[^/?#\s'\"]+@", r"\1***@", text)
+    text = re.sub(_USERINFO, r"\1***@", text)
     if not private:
         text = re.sub(r"([?&;#])([^=&;#?/\s'\"]+)=([^&;#\s'\"]*)", param, text)
     return _mask_path(text, private)
@@ -145,6 +175,9 @@ def _left_out(name: str, value: str) -> bool:
     """Whether the checkpoint leaves out the parameter *name*."""
     if not value or not _secret_name(name):
         return False
+    words = [w.lower() for w in _WORD.findall(name)]
+    if len(words) > 1 and words[-1] in ("key", "keys"):
+        return words[-2] not in _PAGING_KEYS
     paging = _PAGING.intersection(w.lower() for w in _WORD.findall(name))
     if paging:  # "pageToken" is a position, "page_password" is not
         rest = "_".join(w for w in _WORD.findall(name)
@@ -153,34 +186,54 @@ def _left_out(name: str, value: str) -> bool:
     return _says_secret(name) or _may_be_secret(value)
 
 
-def _storable(cursor: Any, omitted: set, private: bool = False) -> Any:
+def _storable(cursor: Any, omitted: set, private: bool = False, depth: int = 0) -> Any:
     """A copy of *cursor* for the checkpoint and the log, without the
     credentials of its URLs. The names of what is left out go into *omitted*."""
     if isinstance(cursor, dict):
-        return {k: _storable(v, omitted, private) for k, v in cursor.items()}
-    if isinstance(cursor, list):
-        return [_storable(v, omitted, private) for v in cursor]
+        kept = {}
+        for name, value in cursor.items():
+            scalar = not isinstance(value, (dict, list, tuple))
+            if (isinstance(name, str) and value is not None
+                    and (_says_secret(name) if not scalar else _left_out(name, str(value)))):
+                omitted.add(name)
+            else:
+                kept[name] = _storable(value, omitted, private, depth)
+        return kept
+    if isinstance(cursor, (list, tuple)):
+        return [_storable(v, omitted, private, depth) for v in cursor]
     if not isinstance(cursor, str):
         return cursor
-    url, userinfo = re.subn(r"(://)[^/?#]+@", r"\1", cursor)
+    url, userinfo = re.subn(_USERINFO, r"\1", cursor)
     if userinfo:
         omitted.add("userinfo")
     # query and fragment pieces, each after its separator
     path, *pieces = re.split("([?#&;])", url)
     head = path
     if "://" in path or path.startswith("/"):
-        head = _mask_path(path, private)
-        if private and url != path and head.count("/") >= 1:
-            head = _mask_path(url, private)
-            pieces = []
+        head = _mask_path(url if private else path, private)
+        if private:  # all that follows the host is masked, or nothing is there
+            if head != url:
+                omitted.add("path")
+            return head
         if head != path:
             omitted.add("path")
     for separator, piece in zip(pieces[::2], pieces[1::2]):
-        name, _, value = piece.partition("=")
-        name = unquote_plus(name)
-        if _left_out(name, unquote_plus(value)):
-            omitted.add(name)
+        name, equals, value = piece.partition("=")
+        if _left_out(unquote_plus(name), unquote_plus(value)):
+            omitted.add(unquote_plus(name))
             continue
+        inner = _inner_url(value)
+        if inner is not None:
+            if not inner or depth >= _DEPTH:
+                omitted.add(unquote_plus(name))
+                continue
+            found: set = set()
+            clean = _storable(inner, found, False, depth + 1)
+            if found:
+                omitted |= found
+                if not unquote_plus(value).startswith("?"):
+                    clean = clean.removeprefix("?")
+                piece = f"{name}{equals}{quote(clean, safe='')}"
         # the first parameter kept after "?" takes its place
         if separator in "&;" and not re.search("[?#]", head):
             separator = "?"
