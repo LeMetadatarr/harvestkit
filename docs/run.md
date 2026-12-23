@@ -51,24 +51,25 @@ complete
 ```
 
 - When a refresh stops, the next `--refresh` continues it. A run without the option goes on with the old dataset.
-- A dataset with several sources is replaced when each of them was refreshed.
+- A dataset with several sources is replaced when each of them was refreshed. Otherwise the refresh waits for it.
 - A refresh that ends with failed items, or with no rows, does not replace the dataset. Its files stay in the folder, and the next `--refresh` starts again.
 - The files that a source keeps in `self._output_dir` are collected again, and an old file that the refresh does not write stays.
 - For a source that was renamed or removed, rename its file `{source}_checkpoint.json`, in the dataset folder and in `{name}.refresh`, for example to `{source}_checkpoint.json.removed`.
-- A refresh keeps the rows that no checkpoint accounts for. With an `id_field`, the old rows that the refresh did not collect are added, and the manifest counts them in `kept_rows`. Without an `id_field`, or for a row with an empty one, the old file stays as `{name}.jsonl.kept-1`.
+- A refresh replaces the rows of its sources. A row that the catalogue no longer has is gone, and no copy of the old file stays. Copy the file first if you need it.
+- The exception is a dataset with rows that no checkpoint accounts for, such as those of a removed source or of a harvest by an older version. With an `id_field`, the old rows that the refresh did not collect are then added, and the manifest counts them in `kept_rows`. Without an `id_field`, or when an old row with an empty one was not collected again, the old file stays as `{name}.jsonl.kept-1`, or the next free number.
 - `--refresh` also works for a source with its own `run()`, when that `run()` uses the harvest of the engine. Another one ends with a message, and the dataset is unchanged.
 
 ## Resume
 
 A run of a complete harvest fetches nothing and logs a warning. To harvest again, use `--refresh`, or move away the files that the warning names.
 
-A crash can stop a run while it writes. The next run cuts off a part of a row at the end of the dataset file and fetches its page again. It never removes a whole row. Deduplication drops the repeated rows. For a source without an `id_field`, the checkpoint records where the page starts, and the run cuts off the copy of the page. A page that the site changed in the meantime stays two times.
+A crash can stop a run while it writes. The next run cuts off a part of a row at the end of the dataset file and fetches its page again. This cut never removes a whole row. Deduplication drops the repeated rows. For a source without an `id_field`, the checkpoint records where the page starts, and the run cuts off the copy of the page. A page that the site changed in the meantime stays two times.
 
 The checkpoint and the manifest are each replaced in one step. A run flushes its writes to the operating system, so a killed process loses nothing. It puts the files on the disk at its end, and before a refresh replaces a dataset.
 
 ## Lost and damaged files
 
-A dataset that holds fewer rows or bytes than its checkpoint records stops the run with `MissingDataError`. To start again, move away the dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`, or set `accept_gap = True` on the source.
+A dataset that holds fewer rows or bytes than its checkpoint records stops the run with `MissingDataError`, also after a complete harvest. To start again, move away the dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`. In Python, set `accept_gap = True` on the source and call `run()`. The command line takes the value of the option, so the attribute has no effect there.
 
 A damaged checkpoint or manifest does not stop a run. The file is renamed to `<file>.damaged-1`, with a warning. For a damaged checkpoint the source starts again from its first page and drops the rows that the dataset has. When the rows cannot be told apart by id, the dataset is renamed to `{name}.jsonl.kept-1` and is collected again. A damaged manifest is written again from the checkpoints. No row is deleted.
 

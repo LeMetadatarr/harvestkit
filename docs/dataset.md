@@ -19,7 +19,7 @@ The rows have the keys that the source gives them, for example `{"id": "12345", 
 
 ## Complete or partial
 
-The manifest is `partial` before the first fetch. It is `complete` when each source of the dataset reached its end and left nothing out. The sources of a dataset are those with a checkpoint for it. A checkpoint that names no dataset counts only when its module is imported.
+The manifest is `partial` before the first fetch. It is `complete` when each source of the dataset reached its end and left nothing out. The sources of a dataset are those with a checkpoint for it. A checkpoint of an older version names no dataset. When its source has another name than the dataset, it counts only when the module of that source is imported.
 
 A source that writes under several names, one for each query, returns all of them from `sources_of_dataset()`. A query that did not run then shows in the manifest.
 
@@ -37,7 +37,7 @@ A source that writes under several names, one for each query, returns all of the
 | `reason` | Meaning |
 | :--- | :--- |
 | `stopped` | The source did not reach its end. Run it again |
-| `failed items` | `fetch()` called `item_failed`. `failed` has the count and the first 20 ids |
+| `failed items` | `fetch()` called `item_failed`. `failed` has the count and the first 20 ids. Collect again with `--refresh` |
 | `lost rows` | The run went on with `--accept-gap`, or the dataset file of a shared dataset was gone |
 | `not started` | A source of `sources_of_dataset()`, or of a refresh, did not run yet |
 
@@ -49,7 +49,7 @@ The checkpoint keeps no credential. [Credentials](credentials.md) says which par
 
 ## Column types in a published dataset
 
-- A key that ends in `_year` becomes an integer. A value that is not a number becomes null.
+- The key `year`, and a key that ends in `_year`, becomes an integer. A value that is not a number becomes null.
 - A key that ends in `_id` becomes a string.
 - A column of booleans is `bool`, of integers `int64`, and with at least one float `float64`.
 - A column that mixes strings with numbers or booleans is `string`.

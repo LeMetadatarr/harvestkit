@@ -14,14 +14,12 @@ harvestkit collects a catalogue into a JSONL file. It saves its position after e
 Python 3.11 or later.
 
 ```bash
-git clone https://github.com/LeMetadatarr/harvestkit
-cd harvestkit
 uv venv
 source .venv/bin/activate
-uv pip install --prerelease=allow .
+uv pip install --prerelease=allow harvestkit
 ```
 
-The extra `hf` installs the Hugging Face publisher. The extra `stealth` installs `unblock_requests` for a source that needs it: `uv pip install --prerelease=allow ".[hf,stealth]"`.
+The extra `hf` installs the Hugging Face publisher. The extra `stealth` installs `unblock_requests` for a source that needs it: `uv pip install --prerelease=allow "harvestkit[hf,stealth]"`.
 
 ## Example
 

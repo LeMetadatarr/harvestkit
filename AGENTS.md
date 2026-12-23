@@ -21,6 +21,6 @@ uv pip install --prerelease=allow -e ".[hf,test]"
 
 Rules:
 
-- A run never deletes a row.
+- Only a complete refresh replaces rows. A run without it cuts off only a part of a row, or the copy of a page that it writes again.
 - No credential goes to a checkpoint or a log.
 - Never edit `harvestkit/version.py`.

@@ -43,8 +43,8 @@ The first cursor is `0`. Override `initial_cursor()` for another one. A cursor i
 | `name` | Name of the source, of its checkpoint and of the dataset |
 | `dataset_name` | Name of the dataset, when several sources write one |
 | `id_field` | Row key that removes repeated rows. A row with an empty value is kept |
-| `default_delay` | Seconds between requests, 1.0 by default. `--delay` replaces it |
-| `sidecars` | Names of other JSONL files that `fetch()` appends to in `self._output_dir` |
+| `default_delay` | Seconds between requests, 1.0 by default. `--delay` replaces it. The HTTP classes wait it. A `fetch()` of your own calls `self.throttle.wait()` before each request |
+| `sidecars` | Names of other JSONL files that `fetch()` appends to in `self._output_dir`. A run repairs their last line too |
 
 `fetch()` calls `self.item_failed(item_id)` for an item that it could not get. The dataset is then partial.
 
@@ -75,11 +75,7 @@ if __name__ == "__main__":
     run_cli(Shows)
 ```
 
-```bash
-harvestkit --list
-```
-
-harvestkit registers no source, so `--list` shows only the sources that your program imports. From a program of yours, `python -m harvestkit shows` runs a registered source.
+With the lines above in `shows.py`, run `python shows.py --output out --limit 1000`. harvestkit registers no source, so `harvestkit --list` prints nothing on its own. A program that imports several sources calls `harvestkit.__main__.main(["shows", "--output", "out"])` to run one by its name.
 
 | Option | Effect |
 | :--- | :--- |

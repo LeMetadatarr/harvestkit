@@ -10,7 +10,7 @@ network. The rule IDs in the messages are those of the contract.
 The client takes a session and a time limit. Give it the time limit of the
 site, which is 0.2 seconds.
 
-```python
+```py
 import pytest
 from harvestkit.testkit import FakeSite, check_empty, check_failures, check_no_secret
 
