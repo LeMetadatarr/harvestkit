@@ -13,6 +13,7 @@ import pytest
 from harvestkit import engine
 from harvestkit.engine import Source, register, run_cli
 from harvestkit.publish import publish
+from harvestkit.testkit import check_export
 
 PAGES = {0: ["a", "b"], 1: ["c", "d"], 2: ["e"]}
 
@@ -142,6 +143,49 @@ def test_a_normal_run_ends_a_replacement_that_was_killed(tmp_path):
         assert {r["edition"] for r in rows(folder)} in ({2}, old)
         assert json.loads((folder / "letters_checkpoint.json").read_text())["size"] == (
             folder / "letters.jsonl").stat().st_size
+
+
+@pytest.mark.parametrize("id_field", ["id", ""])
+def test_the_export_check_of_the_test_kit(tmp_path, id_field):
+    expected = [{"id": i, "edition": 1, "t": "é" * 9} for i in "abcde"]
+    check_export(lambda: make(id_field=id_field), tmp_path, expected)
+    for folder in tmp_path.iterdir():
+        assert manifest(folder)["state"] == "complete"
+
+
+class PrivatePages(Letters):
+    """Its position is in a URL that the checkpoint does not keep."""
+
+    private_url = True
+    id_field = "id"
+
+    def initial_cursor(self):
+        return "https://api.example.org/hunter2/0"
+
+    def fetch(self, cursor):
+        page = int(cursor.rpartition("/")[2])
+        self.item_failed(f"page {page}")
+        rows, following = super().fetch(page)
+        return rows, following and f"https://api.example.org/hunter2/{following}"
+
+
+def test_a_private_url_starts_again_and_doubles_nothing(tmp_path):
+    for folder in each_kill(tmp_path, lambda f: PrivatePages().run(f)):
+        PrivatePages().run(folder)
+        assert ids(folder) == "abcde"
+        assert manifest(folder)["sources"]["letters"]["failed"] == {
+            "count": 3, "ids": ["page 0", "page 1", "page 2"]}
+        assert not [p for p in folder.iterdir() if "hunter2" in p.read_text()]
+
+
+def test_a_private_url_does_not_start_again_when_a_row_has_no_id(tmp_path):
+    class Blank(PrivatePages):
+        def fetch(self, cursor):
+            rows, following = super().fetch(cursor)
+            return [*rows, {"id": ""}], following
+    Blank().run(tmp_path, limit=2)
+    with pytest.raises(engine.MissingParameterError):
+        Blank().run(tmp_path)
 
 
 # --- the last line --------------------------------------------------------------

@@ -417,9 +417,6 @@ def test_a_source_that_cannot_restore_its_cursor(tmp_path):
             "MissingParameterError: ") in str(caught.value)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "private_url: the checkpoint keeps only the host of a URL cursor, so the "
-    "position is lost and a stopped export cannot continue"))
 def test_an_export_with_a_private_url_cursor_survives_every_stop(tmp_path):
     class Private(Pages):
         private_url = True
