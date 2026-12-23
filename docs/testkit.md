@@ -107,7 +107,8 @@ call: if a run does not reach the request that must fail, the check raises
 `ValueError`.
 
 `check_no_secret(call, secret, site, caplog_text=None, files=())` runs all
-cases and then a good reply. It looks for `secret` in each traceback with its chained errors (E3).
+cases and then a good reply. The good reply needs a reply for each URL, and the
+call must not raise then. It looks for `secret` in each traceback with its chained errors (E3).
 It also looks in the log at DEBUG level, in `caplog_text` and in `files`
 (Q5). The check does not read the log records of `urllib3`, which a client
 cannot stop. A key in a query shows there at DEBUG level. Put the key in a
@@ -147,5 +148,6 @@ there, the check raises `ValueError`.
 - A plain 403, without a block page.
 - An adapter that opens its own connections and does not call
   `HTTPAdapter.send`. `site.everywhere()` refuses its connection.
+- An adapter that is pinned to IPv6. It cannot reach the site.
 - A transport that does not use `requests`, such as `curl_cffi`.
   `site.everywhere()` refuses a connection of the Python `socket` module only.

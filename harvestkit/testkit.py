@@ -154,24 +154,15 @@ class FakeSite:
         transport changes. Any other socket that leaves this machine raises
         RealNetworkRefused.
         """
-        def send(adapter, request, *args, **kwargs):
-            return _deliver(self, adapter, request, *args, **kwargs)
-
-        connect, resolve = socket.socket.connect, socket.getaddrinfo
-
-        def local_connect(sock, address):
-            if isinstance(address, tuple):
-                _refuse_remote(address[0])
-            return connect(sock, address)
-
-        def local_resolve(host, *args, **kwargs):
-            _refuse_remote(host)
-            return resolve(host, *args, **kwargs)
-
-        with mock.patch.object(HTTPAdapter, "send", send), \
-                mock.patch.object(socket.socket, "connect", local_connect), \
-                mock.patch.object(socket, "getaddrinfo", local_resolve):
+        _SITES.append(self)
+        if len(_SITES) == 1:
+            _PATCHES.extend(_take_over())
+        try:
             yield self
+        finally:
+            _SITES.remove(self)
+            while _PATCHES and not _SITES:
+                _PATCHES.pop().stop()
 
     def _find(self, url: str) -> list | None:
         """The status, headers and body of the newest reply that matches *url*."""
@@ -199,6 +190,33 @@ def _refuse_remote(host: Any) -> None:
 
 
 _SEND = HTTPAdapter.send
+# The sites inside everywhere(), and the patches that they share.
+_SITES: list[FakeSite] = []
+_PATCHES: list = []
+
+
+def _take_over() -> list:
+    """Send HTTPAdapter requests to the newest site, and block other hosts."""
+    connect, resolve = socket.socket.connect, socket.getaddrinfo
+
+    def send(adapter, request, *args, **kwargs):
+        return _deliver(_SITES[-1], adapter, request, *args, **kwargs)
+
+    def local_connect(sock, address):
+        if isinstance(address, tuple):
+            _refuse_remote(address[0])
+        return connect(sock, address)
+
+    def local_resolve(host, *args, **kwargs):
+        _refuse_remote(host)
+        return resolve(host, *args, **kwargs)
+
+    patches = [mock.patch.object(HTTPAdapter, "send", send),
+               mock.patch.object(socket.socket, "connect", local_connect),
+               mock.patch.object(socket, "getaddrinfo", local_resolve)]
+    for patch in patches:
+        patch.start()
+    return patches
 
 
 def _deliver(site: FakeSite, adapter: HTTPAdapter,
@@ -376,6 +394,13 @@ def _need_request(site: FakeSite, sent: int, outcome: Any) -> None:
             "a new client in each call, with site.session()")
 
 
+def _need_replies(site: FakeSite, sent: int) -> None:
+    for request in site.requests[sent:]:
+        if site._find(request.url) is None:
+            raise ValueError(f"no reply is set for {request.url}: set a reply "
+                             "with site.reply()")
+
+
 def _no_time_out(label: str, got: str, site: FakeSite) -> str:
     return (f"Q1 [{label}]: did not time out, and returned {got}. Give the "
             f"client site.time_limit ({site.time_limit} s)")
@@ -473,6 +498,12 @@ def check_no_secret(call: Callable[[], Any], secret: str, site: FakeSite,
             finally:
                 site.ok()
         _need_request(site, sent, outcome)
+        if not name:
+            _need_replies(site, sent)
+            if isinstance(outcome, Exception):
+                raise ValueError(
+                    f"the good reply raised {type(outcome).__name__}: set a "
+                    "reply that the call can read, with site.reply()")
         if any(secret in line for line in lines):
             breaks.append(f"Q5 [{label}]: the secret is in the log")
     if secret in (caplog_text or ""):
@@ -495,10 +526,7 @@ def check_empty(call: Callable[[], Any], site: FakeSite) -> None:
     except Exception as exc:
         error = exc
     _need_request(site, sent, error or result)
-    for request in site.requests[sent:]:
-        if site._find(request.url) is None:
-            raise ValueError(f"no reply is set for {request.url}: set one "
-                             "with site.reply()")
+    _need_replies(site, sent)
     if error:
         _report([f"R1 [empty]: raised {type(error).__name__} for an empty result"])
     elif not isinstance(result, list) or result:
