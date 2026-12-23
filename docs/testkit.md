@@ -163,6 +163,15 @@ class Unavailable(Exception):
         self.status, self.retry_after = status, retry_after
 ```
 
+An error of `requests` as the message fails too. `pickle` and `copy.deepcopy`
+of a connection error lose the host name in the text of the `urllib3` error
+inside it.
+
+```py
+raise Unavailable(exc) from exc                      # the copy loses text
+raise Unavailable(f"get_show {number}: {exc}") from exc  # passes
+```
+
 `check_failures` and `check_search_stops` compare the class, `str`, `args`,
 `status` and `retry_after` of the error and of each copy. `skip=("copy",)` turns
 the rule off. The class of an error must be at the top level of its module,
