@@ -8,6 +8,9 @@
                            "failed": {"count": 1, "ids": ["17"]}}},
      "rows": 5120}
 
+The reason ``cut`` is a source that the site ended before all of its catalogue;
+``cut`` names the parts. A refresh replaces the dataset also then.
+
 A dataset that a run is writing has no ``rows``. A refresh that kept rows which
 no known source wrote counts them in ``kept_rows``. Rows without an id are not
 merged: the old file stays beside the new one. ``kept_files`` names the old files
@@ -80,9 +83,11 @@ def _source_state(ckpt: Dict[str, Any]) -> Dict[str, Any]:
         reason = "failed items"
     elif "lost" in ckpt:
         reason = "lost rows"
+    elif "cut" in ckpt:
+        reason = "cut"
     else:
         return {"state": "complete"}
-    losses = {key: ckpt[key] for key in ("failed", "lost") if key in ckpt}
+    losses = {key: ckpt[key] for key in ("failed", "lost", "cut") if key in ckpt}
     return {"state": "partial", "reason": reason, **losses}
 
 
@@ -162,6 +167,11 @@ def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
                     text += f" ({', '.join(entry['failed']['ids'])})"
             if "lost" in entry:
                 text += f", at least {entry['lost']} rows lost"
+            if "cut" in entry:
+                if entry["reason"] != "cut":
+                    text += ", cut"
+                if ids:
+                    text += f" ({', '.join(entry['cut'])})"
             reasons.append(text)
     return "; ".join(reasons)
 
@@ -187,7 +197,7 @@ def start_refresh(dataset: str, name: str, expected: Iterable[str], output_dir: 
                     folder.resolve(), set_aside(folder).name)
     manifest = read_manifest(dataset, folder)
     sources = manifest.get("sources", {})
-    failed = any(entry.get("reason") in ("failed items", "lost rows")
+    failed = any(entry.get("reason") in ("failed items", "lost rows", "cut")
                  for source, entry in sources.items()
                  if source == name or source.startswith(f"{name}."))
     if not sources or manifest["state"] == "complete" or failed:
@@ -292,11 +302,11 @@ def _keep_copy(path: Path) -> Path:
 def _keep_old_files(dataset: str, id_field: str, feeding: Iterable[str],
                     output_dir: Path, folder: Path) -> None:
     """Keep each old JSONL file whose new one lacks some of its rows, unless each
-    source collected both with the same options."""
+    source collected both with the same options and none was cut short."""
     new = dict(_checkpoints(dataset, folder, feeding))
     old_ones = list(_checkpoints(dataset, output_dir, feeding))
     # With no checkpoint, nothing tells what the old files hold.
-    if old_ones and all(ckpt.get("options") is not None
+    if old_ones and not any("cut" in ckpt for ckpt in new.values()) and all(ckpt.get("options") is not None
                         and ckpt["options"] == new.get(name, {}).get("options")
                         for name, ckpt in old_ones):
         return
@@ -315,8 +325,9 @@ def _keep_old_files(dataset: str, id_field: str, feeding: Iterable[str],
 
 def finish_refresh(dataset: str, output_dir: Path, id_field: str,
                    feeding: Iterable[str]) -> bool:
-    """Put the files of a complete refresh in place. False when there is none,
-    or when it has no rows: that is a fault of the source, not a new dataset.
+    """Put the files of a refresh in place when each source is complete or cut.
+    False when there is no such refresh, or when it has no rows: that is a fault
+    of the source, not a new dataset.
 
     The manifest goes last. While it is in the folder, a stop is not final: the
     next call moves the files that are left.
@@ -326,7 +337,9 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
     if is_damaged(manifest):
         return False  # start_refresh sets the folder aside
     done = read_manifest(dataset, folder)
-    if done.get("state") != "complete" or not done.get("rows"):
+    sources = done.get("sources", {}).values()
+    if not done.get("rows") or not sources or any(
+            entry["state"] != "complete" and entry.get("reason") != "cut" for entry in sources):
         return False
     move_set_aside(folder, output_dir)
     if _jsonl_path(dataset, folder).exists():
