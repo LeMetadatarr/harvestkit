@@ -77,7 +77,7 @@ def test_a_cut_refresh_replaces_the_dataset_and_keeps_the_old_file(tmp_path, row
     make(row_options=row_options, id_field="id", edition=3).run(tmp_path, refresh=True)
 
     assert {r["edition"] for r in rows(tmp_path)} == {3}  # asked again
-    assert kept(tmp_path) == (["abcde"] if row_options == () else ["abcde", "ab"])
+    assert kept(tmp_path) == ["abcde"]  # no id is missing now
 
 
 def test_a_cut_refresh_that_loses_no_row_keeps_no_file(tmp_path):
@@ -86,6 +86,23 @@ def test_a_cut_refresh_that_loses_no_row_keeps_no_file(tmp_path):
 
     assert {r["edition"] for r in rows(tmp_path)} == {2}
     assert not kept(tmp_path)
+
+
+def test_a_refresh_cut_before_the_first_row_starts_again(tmp_path, monkeypatch):
+    make(site_cuts=False).run(tmp_path)
+
+    def nothing(self, cursor):
+        self.cut_short("vowels")
+        return [], None
+
+    with monkeypatch.context() as patch:
+        patch.setattr(Short, "fetch", nothing)
+        make().run(tmp_path, refresh=True)
+    assert ids(tmp_path) == "abcde"  # no rows: not a new dataset
+
+    make(edition=2).run(tmp_path, refresh=True)
+
+    assert (ids(tmp_path), kept(tmp_path)) == ("ab", ["abcde"])
 
 
 def test_a_failed_item_with_a_cut_does_not_replace_the_dataset(tmp_path):
@@ -173,7 +190,7 @@ def full_at(number, run):
         try:
             run()
         except OSError as exc:
-            assert exc.errno == errno.ENOSPC or count >= number
+            assert exc.errno == errno.ENOSPC
     return count >= number
 
 
