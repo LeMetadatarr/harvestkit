@@ -148,11 +148,15 @@ class FakeSite:
 
     @contextmanager
     def everywhere(self):
-        """Send the requests of every ``requests.Session`` to this site.
+        """Send the requests of every ``HTTPAdapter`` to this site.
 
-        Any other socket that leaves this machine raises RealNetworkRefused.
+        The session and the adapter of the client run as they are. Only the
+        transport changes. Any other socket that leaves this machine raises
+        RealNetworkRefused.
         """
-        session, send = self.session(), requests.Session.send
+        def send(adapter, request, *args, **kwargs):
+            return _deliver(self, adapter, request, *args, **kwargs)
+
         connect, resolve = socket.socket.connect, socket.getaddrinfo
 
         def local_connect(sock, address):
@@ -164,11 +168,19 @@ class FakeSite:
             _refuse_remote(host)
             return resolve(host, *args, **kwargs)
 
-        with mock.patch.object(requests.Session, "send",
-                               lambda _, request, **kw: send(session, request, **kw)), \
+        with mock.patch.object(HTTPAdapter, "send", send), \
                 mock.patch.object(socket.socket, "connect", local_connect), \
                 mock.patch.object(socket, "getaddrinfo", local_resolve):
             yield self
+
+    def _find(self, url: str) -> list | None:
+        """The status, headers and body of the newest reply that matches *url*."""
+        parts = urlsplit(url)
+        targets = (parts.path, urlunsplit(("", "", parts.path, parts.query, "")))
+        return next(
+            (reply for pattern, *reply in self._replies
+             if pattern in targets
+             or any(re.fullmatch(pattern, target) for target in targets)), None)
 
     def _receive(self, request: requests.PreparedRequest) -> str | None:
         """Record a request and give the case that applies to it."""
@@ -186,24 +198,34 @@ def _refuse_remote(host: Any) -> None:
         raise RealNetworkRefused(f"the test tried to connect to {host}")
 
 
+_SEND = HTTPAdapter.send
+
+
+def _deliver(site: FakeSite, adapter: HTTPAdapter,
+             request: requests.PreparedRequest, stream=False, timeout=None,
+             verify=True, cert=None, proxies=None) -> requests.Response:
+    """Send *request* from *adapter* to the site in place of its host."""
+    case = site._receive(request)
+    target = (site._dead.getsockname() if case == "refused"
+              else site._server.server_address)
+    local = request.copy()
+    parts = urlsplit(request.url)
+    local.url = urlunsplit(
+        ("http", "%s:%d" % target, parts.path, parts.query, ""))
+    if case:
+        local.headers["X-Testkit-Case"] = case
+    response = _SEND(adapter, local, stream, timeout, verify, cert, {})
+    response.url, response.request = request.url, request
+    return response
+
+
 class _Adapter(HTTPAdapter):
     def __init__(self, site: FakeSite) -> None:
         super().__init__()
         self.site = site
 
-    def send(self, request, **kwargs):
-        case = self.site._receive(request)
-        target = (self.site._dead.getsockname() if case == "refused"
-                  else self.site._server.server_address)
-        local = request.copy()
-        parts = urlsplit(request.url)
-        local.url = urlunsplit(
-            ("http", "%s:%d" % target, parts.path, parts.query, ""))
-        if case:
-            local.headers["X-Testkit-Case"] = case
-        response = super().send(local, **{**kwargs, "proxies": {}})
-        response.url, response.request = request.url, request
-        return response
+    def send(self, request, *args, **kwargs):
+        return _deliver(self.site, self, request, *args, **kwargs)
 
 
 class _SiteSession(requests.Session):
@@ -235,12 +257,7 @@ class _Handler(BaseHTTPRequestHandler):
         case = self.headers.get("X-Testkit-Case")
         if case == "time limit":
             site._closing.wait(site.allowed + 0.3)
-        targets = (urlsplit(self.path).path, self.path)
-        status, headers, body = next(
-            (reply for pattern, *reply in site._replies
-             if pattern in targets
-             or any(re.fullmatch(pattern, target) for target in targets)),
-            (404, {}, b"Not Found"))
+        status, headers, body = site._find(self.path) or (404, {}, b"Not Found")
         if case and case not in _OWN_BODY:
             failure = CASES[case]
             json_service = headers.get("Content-Type") == _JSON["Content-Type"]
@@ -327,19 +344,27 @@ def check_search_stops(call: Callable[[], Any], errors: Any, site: FakeSite, *,
                        skip):
         for after in range(1, count):
             label = f"{name} after {after}"
+            seen, error, result = len(site.requests), None, None
             site.fail(name, after)
             try:
                 result = _result(call)
             except Exception as exc:
-                breaks += _wrong_error(name, label, exc, errors)
-            else:
-                got = (f"{len(result)} of {len(whole)} items"
-                       if isinstance(result, list) else reprlib.repr(result))
-                breaks.append(_no_time_out(label, got, site) if name == "time limit"
-                              else f"R3 [{label}]: returned {got} "
-                                   f"instead of raising {_due(name)}")
+                error = exc
             finally:
                 site.ok()
+            sent = len(site.requests) - seen
+            if sent <= after:
+                raise ValueError(
+                    f"the call sent {sent} request(s), so none failed after "
+                    f"{after}: make a new client in each call, with site.session()")
+            if error:
+                breaks += _wrong_error(name, label, error, errors)
+                continue
+            got = (f"{len(result)} of {len(whole)} items"
+                   if isinstance(result, list) else reprlib.repr(result))
+            breaks.append(_no_time_out(label, got, site) if name == "time limit"
+                          else f"R3 [{label}]: returned {got} "
+                               f"instead of raising {_due(name)}")
     _report([b for b in breaks if b.split()[0] not in skip])
 
 
@@ -425,25 +450,31 @@ def _debug_log():
 
 def check_no_secret(call: Callable[[], Any], secret: str, site: FakeSite,
                     caplog_text: str | None = None, files: tuple = ()) -> None:
-    """Run every failure case and look for *secret* in all that comes out.
+    """Run every failure case and a good reply, and look for *secret*.
 
     The client must hold *secret* as its key. The check reads the tracebacks,
     the log at DEBUG level, *caplog_text* and *files*.
     """
     breaks = []
-    for name in CASES:
-        site.fail(name)
+    for name in (*CASES, None):
+        site.ok()
+        if name:
+            site.fail(name)
+        label = name or "good reply"
+        sent = len(site.requests)
         with _debug_log() as lines:
             try:
-                _result(call)
+                outcome = _result(call)
             except Exception as exc:
+                outcome = exc
                 if secret in "".join(traceback.format_exception(
                         type(exc), exc, exc.__traceback__)):
-                    breaks.append(f"E3 [{name}]: the secret is in the exception")
+                    breaks.append(f"E3 [{label}]: the secret is in the exception")
             finally:
                 site.ok()
+        _need_request(site, sent, outcome)
         if any(secret in line for line in lines):
-            breaks.append(f"Q5 [{name}]: the secret is in the log")
+            breaks.append(f"Q5 [{label}]: the secret is in the log")
     if secret in (caplog_text or ""):
         breaks.append("Q5: the secret is in caplog_text")
     breaks += [f"Q5: the secret is in the file {path}" for path in map(Path, files)
@@ -452,16 +483,27 @@ def check_no_secret(call: Callable[[], Any], secret: str, site: FakeSite,
 
 
 def check_empty(call: Callable[[], Any], site: FakeSite) -> None:
-    """A good reply with no hits gives an empty list."""
+    """A good reply with no hits gives an empty list.
+
+    Each URL that the call reads must have a reply.
+    """
     site.ok()
+    sent = len(site.requests)
+    result = error = None
     try:
         result = _result(call)
     except Exception as exc:
-        _report([f"R1 [empty]: raised {type(exc).__name__} for an empty result"])
-    else:
-        if not isinstance(result, list) or result:
-            returned = reprlib.repr(result)
-            _report([f"R2 [empty]: returned {returned} instead of an empty list"])
+        error = exc
+    _need_request(site, sent, error or result)
+    for request in site.requests[sent:]:
+        if site._find(request.url) is None:
+            raise ValueError(f"no reply is set for {request.url}: set one "
+                             "with site.reply()")
+    if error:
+        _report([f"R1 [empty]: raised {type(error).__name__} for an empty result"])
+    elif not isinstance(result, list) or result:
+        returned = reprlib.repr(result)
+        _report([f"R2 [empty]: returned {returned} instead of an empty list"])
 
 
 class _Stop(BaseException):
@@ -498,6 +540,10 @@ def check_export(make_source: Callable[[], engine.Source], output_dir: Path,
     folder = output_dir / "no-stop"
     with _writes(steps[0]) as appends, _writes(steps[1]) as saves:
         make_source().run(folder)
+    if not appends or not saves:
+        raise ValueError(
+            f"the check can run no stop: the export made {len(appends)} "
+            f"append(s) and {len(saves)} checkpoint save(s) through the engine")
     breaks = _differences("no stop", make_source(), folder, expected_rows)
     for step, count in zip(steps, (len(appends), len(saves))):
         for number in range(1, count + 1):

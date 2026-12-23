@@ -34,7 +34,8 @@ def test_contract(site):
 ```
 
 If a client takes no session, run the checks inside `with site.everywhere():`
-and make the client there.
+and make the client there. The session and the adapters of the client run as
+they are, so its retries, cache and rate limit run too.
 
 ## The fake site
 
@@ -43,9 +44,9 @@ and make the client there.
 | `site.reply(path_or_regex, body, status=200, headers=None)` | Sets the good reply for a URL path. The newest match wins. A path without a match gives 404. |
 | `site.fail(case, after=0)` | Each request fails as `case`, after `after` good requests. |
 | `site.ok()` | Ends the failure. |
-| `site.requests` | The requests: method, original URL and headers. |
-| `site.session()` | A session that sends each request to the site. `response.url` is the original URL. |
-| `site.everywhere()` | Sends the requests of each `requests.Session` to the site. A connection that leaves the machine raises `RealNetworkRefused`. |
+| `site.requests` | The requests: method, original URL and headers. A retry inside an adapter adds no entry. |
+| `site.session()` | A session that sends each request to the site. `response.url` is the original URL. It does not use adapters that you mount on it. |
+| `site.everywhere()` | Sends the requests of each `requests` `HTTPAdapter` to the site. A connection that leaves the machine raises `RealNetworkRefused`. |
 
 ## The failure cases
 
@@ -101,10 +102,12 @@ iterator, pass `lambda: list(...)`.
 
 `check_search_stops(call, errors, site)` is for a call that reads several pages
 (R3). It runs `call` once without a failure. Then it fails each request after
-the first, once for each case but `404`. The call must raise.
+the first, once for each case but `404`. The call must raise. Make a new client in each
+call: if a run does not reach the request that must fail, the check raises
+`ValueError`.
 
 `check_no_secret(call, secret, site, caplog_text=None, files=())` runs all
-cases. It looks for `secret` in each traceback with its chained errors (E3).
+cases and then a good reply. It looks for `secret` in each traceback with its chained errors (E3).
 It also looks in the log at DEBUG level, in `caplog_text` and in `files`
 (Q5). The check does not read the log records of `urllib3`, which a client
 cannot stop. A key in a query shows there at DEBUG level. Put the key in a
@@ -113,7 +116,9 @@ you got at another time. Give the client the secret in a variable: a traceback
 shows the source line of the call.
 
 `check_empty(call, site)` expects an empty list for a reply without hits (R1,
-R2). Set that reply with `site.reply` first.
+R2). Set that reply with `site.reply` first. A URL without a reply raises
+`ValueError`. A call that sends no request raises `ValueError` too, as in
+`check_failures` and `check_no_secret`.
 
 `check_export(make_source, output_dir, expected_rows)` runs a harvestkit
 `Source` to the end. Then it runs it again in empty folders and stops it before
@@ -122,7 +127,9 @@ source again and compares the rows with `expected_rows`, without their order
 (X2). `make_source` returns a new `Source` each time. Set its delay to 0.
 A source with a credential in its cursor declares it in `secret_params` and adds
 it again in `restore_cursor` (see [dataset.md](dataset.md)). If it does not,
-the check reports the `MissingParameterError` of the next run.
+the check reports the `MissingParameterError` of the next run. The source must
+write through the engine. If the run appends no rows or saves no checkpoint
+there, the check raises `ValueError`.
 
 ## What the kit does not check
 
@@ -135,5 +142,10 @@ the check reports the `MissingParameterError` of the next run.
   each row. X2: the partial mark, and the second try of a failed item.
 - That the client sends the secret at all.
 - The log records of `urllib3`.
+- A secret that the client encodes, such as base64 or URL encoding.
+- The log of a logger with `propagate=False`.
+- A plain 403, without a block page.
+- An adapter that opens its own connections and does not call
+  `HTTPAdapter.send`. `site.everywhere()` refuses its connection.
 - A transport that does not use `requests`, such as `curl_cffi`.
   `site.everywhere()` refuses a connection of the Python `socket` module only.
