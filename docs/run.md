@@ -89,7 +89,7 @@ files that you do not need.
 
 A run of a complete harvest fetches nothing and logs a warning. To harvest again, use `--refresh`, or move away the files that the warning names. A refresh replaces the dataset. To keep it and collect other rows, such as a higher range of ids, use `--output` with another folder.
 
-A crash can stop a run while it writes. The next run cuts off a part of a row at the end of the dataset file and fetches its page again. This cut never removes a whole row. Deduplication drops the repeated rows. For a source without an `id_field`, the checkpoint records where the page starts, and the run cuts off the copy of the page. A page that the site changed in the meantime stays two times.
+A crash can stop a run while it writes. The next run cuts off a part of a row at the end of the dataset file and fetches its page again. This cut never removes a whole row. Deduplication drops the repeated rows. For a source without an `id_field`, the checkpoint records where the page starts, and the run cuts off the copy of the page. A page that the site changed in the meantime stays two times. This repair is for the dataset only, so such a stop can double rows of a sidecar.
 
 The checkpoint and the manifest are each replaced in one step. A run flushes its writes to the operating system, so a killed process loses nothing. It puts the files on the disk at its end, and before a refresh replaces a dataset.
 

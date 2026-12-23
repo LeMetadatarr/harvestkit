@@ -13,6 +13,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import re
 import time
 from pathlib import Path
 from typing import Any, Dict, Iterable, Set
@@ -67,11 +68,31 @@ def is_damaged(path: Path) -> bool:
 
 def set_aside(path: Path, why: str = "damaged") -> Path:
     """Rename *path* to a free name beside it. Nothing is removed."""
+    target = _free_name(path, why)
+    os.replace(path, target)
+    return target
+
+
+def _free_name(path: Path, why: str) -> Path:
     number = 1
     while (target := path.with_name(f"{path.name}.{why}-{number}")).exists():
         number += 1
-    os.replace(path, target)
     return target
+
+
+def move_set_aside(folder: Path, output_dir: Path) -> None:
+    """Move each file that was set aside in *folder* to *output_dir*, before
+    *folder* is removed. None replaces a file: a taken name gets the next number."""
+    for path in sorted(folder.rglob("*")):
+        match = re.fullmatch(r"(.*)\.(damaged|kept)-\d+", path.name)
+        if not match or not path.is_file():
+            continue
+        target = output_dir / path.relative_to(folder)
+        if target.exists():
+            target = _free_name(target.with_name(match[1]), match[2])
+        target.parent.mkdir(parents=True, exist_ok=True)
+        os.replace(path, target)
+        LOG.warning("%s is now %s", path.resolve(), target.resolve())
 
 
 def read_json(path: Path) -> Dict[str, Any]:

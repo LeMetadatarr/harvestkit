@@ -33,6 +33,7 @@ from harvestkit.checkpoint import (
     end_last_line,
     is_damaged,
     load_existing_ids,
+    move_set_aside,
     read_json,
     save_checkpoint,
     set_aside,
@@ -193,8 +194,10 @@ def start_refresh(dataset: str, name: str, expected: Iterable[str], output_dir: 
         # Renamed first: a stop while files are removed leaves no half refresh.
         discarded = output_dir / f"{dataset}.discarded"
         if discarded.exists():
+            move_set_aside(discarded, output_dir)
             shutil.rmtree(discarded)
         if folder.exists():
+            move_set_aside(folder, output_dir)
             os.replace(folder, discarded)
             shutil.rmtree(discarded)
         folder.mkdir()
@@ -287,15 +290,16 @@ def _keep_copy(path: Path) -> Path:
 
 
 def _keep_old_files(dataset: str, id_field: str, feeding: Iterable[str],
-                    output_dir: Path, folder: Path) -> list:
+                    output_dir: Path, folder: Path) -> None:
     """Keep each old JSONL file whose new one lacks some of its rows, unless each
-    source collected both with the same options. Returns the names of the copies."""
+    source collected both with the same options."""
     new = dict(_checkpoints(dataset, folder, feeding))
-    if all(ckpt.get("options") is not None
-           and ckpt["options"] == new.get(name, {}).get("options")
-           for name, ckpt in _checkpoints(dataset, output_dir, feeding)):
-        return []
-    kept = []
+    old_ones = list(_checkpoints(dataset, output_dir, feeding))
+    # With no checkpoint, nothing tells what the old files hold.
+    if old_ones and all(ckpt.get("options") is not None
+                        and ckpt["options"] == new.get(name, {}).get("options")
+                        for name, ckpt in old_ones):
+        return
     for path in sorted(folder.rglob("*.jsonl")):
         old = output_dir / path.relative_to(folder)
         if not old.exists():
@@ -305,10 +309,8 @@ def _keep_old_files(dataset: str, id_field: str, feeding: Iterable[str],
         lost = len(_keys(old, field) - _keys(path, field))
         if lost:
             aside = _keep_copy(old)
-            kept.append(aside.relative_to(output_dir).as_posix())
             LOG.warning("%d rows of %s are not in the new file; the old file is now "
                         "%s (%d bytes)", lost, old.name, aside.name, aside.stat().st_size)
-    return kept
 
 
 def finish_refresh(dataset: str, output_dir: Path, id_field: str,
@@ -326,13 +328,18 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
     done = read_manifest(dataset, folder)
     if done.get("state") != "complete" or not done.get("rows"):
         return False
+    move_set_aside(folder, output_dir)
     if _jsonl_path(dataset, folder).exists():
         _keep_unknown_rows(dataset, id_field, feeding, output_dir, folder,
                            done["sources"])
+    _keep_old_files(dataset, id_field, feeding, output_dir, folder)
+    # each JSONL file of this refresh, also those that an earlier try has moved
+    written = {f"{dataset}.jsonl", *(p.relative_to(folder).as_posix()
+                                     for p in folder.rglob("*.jsonl"))}
     kept = {*done.get("kept_files", ()),
             *read_manifest(dataset, output_dir).get("kept_files", ()),
-            *_keep_old_files(dataset, id_field, feeding, output_dir, folder),
-            *(p.name for p in output_dir.glob(f"{dataset}.jsonl.kept-*"))}
+            *(p.relative_to(output_dir).as_posix()
+              for name in written for p in output_dir.glob(f"{name}.kept-*"))}
     kept = sorted(name for name in kept if (output_dir / name).exists())
     if kept:
         write_atomic(manifest, json.dumps(
