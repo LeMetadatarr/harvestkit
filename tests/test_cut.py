@@ -7,6 +7,7 @@ import sys
 import pytest
 from test_safe_state import STEPS, Letters, each_kill, ids, manifest, rows
 
+from harvestkit.manifest import why_partial
 from harvestkit.publish import publish
 
 
@@ -173,6 +174,109 @@ def test_a_shared_dataset_is_replaced_when_each_source_is_complete_or_cut(tmp_pa
     Other().run(tmp_path, refresh=True)
     assert manifest(tmp_path)["sources"] == {"letters": CUT, "other": {"state": "complete"}}
     assert not (tmp_path / "letters.refresh").exists()
+
+
+class Slow(Short):
+    """Four pages; each run stops after two of them."""
+
+    name = "slow"
+    dataset_name = "letters"
+    site_cuts = False
+
+    def run(self, *args, **kwargs):
+        self.asked = 0
+        return super().run(*args, **kwargs)
+
+    def fetch(self, cursor):
+        self.asked += 1
+        if self.asked == 3:
+            raise RuntimeError("the night is over")
+        return [{"id": f"s{cursor}", "edition": self.edition}], cursor + 1 if cursor < 3 else None
+
+
+@pytest.mark.parametrize("site_cuts", [True, False])
+def test_a_cut_source_keeps_what_its_sibling_has_collected(tmp_path, site_cuts):
+    make(site_cuts=False, id_field="id").run(tmp_path)
+    slow = type("Slow", (Slow,), {"id_field": "id"})
+    with pytest.raises(RuntimeError):
+        slow().run(tmp_path)
+    slow().run(tmp_path)
+
+    def night():
+        make(site_cuts=site_cuts, id_field="id", edition=2).run(tmp_path, refresh=True)
+        try:
+            type("Slow", (slow,), {"edition": 2})().run(tmp_path, refresh=True)
+        except RuntimeError:
+            pass
+        return {r["edition"] for r in rows(tmp_path)} == {2}
+
+    assert next((number for number in range(1, 7) if night()), None) == 2
+    assert "s3" in ids(tmp_path)
+
+
+def test_a_log_of_a_shared_dataset_names_the_other_sources(tmp_path, caplog):
+    make(id_field="id").run(tmp_path)
+    Other().run(tmp_path)
+    caplog.clear()
+
+    make(id_field="id").run(tmp_path)
+
+    assert ("--refresh asks again, and replaces the dataset when its other sources are "
+            "refreshed too") in caplog.text
+
+
+def test_more_than_twenty_cut_parts_are_counted(tmp_path, caplog):
+    def many(self, cursor):
+        for number in range(25):
+            self.cut_short(f"p{number:02}")
+        return [{"id": "a", "edition": 1}], None
+
+    make(fetch=many).run(tmp_path)
+    make(fetch=many).run(tmp_path)
+
+    named = ", ".join(f"p{number:02}" for number in range(20)) + " and 5 more, 25 in all"
+    assert why_partial("letters", tmp_path) == f"letters: cut ({named})"
+    assert f"the site cut {named} short" in caplog.text
+
+
+class One(Short):
+    """A site with one entry, all of it."""
+
+    def fetch(self, cursor):
+        return [{"id": "a", "edition": 1}], None
+
+
+def harvest_of_one(folder):
+    type("Letters", (One,), {"row_options": (), "id_field": "id"})().run(folder)
+
+
+def cut_is_told(folder):
+    """A dataset with rows of the cut refresh is partial."""
+    path = folder / "letters.jsonl"
+    if path.exists() and '"edition": 2' in path.read_text():
+        assert "cut (vowels)" in why_partial("letters", folder), folder.name
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_kill_leaves_no_cut_rows_that_read_as_complete(tmp_path, monkeypatch, links):
+    if not links:
+        monkeypatch.setattr(os, "link", no_hard_links)
+    for folder in each_kill(tmp_path, cut_refresh, 0, harvest_of_one):
+        cut_is_told(folder)
+
+
+@pytest.mark.parametrize("links", [True, False])
+def test_a_full_disk_leaves_no_cut_rows_that_read_as_complete(tmp_path, monkeypatch, links):
+    if not links:
+        monkeypatch.setattr(os, "link", no_hard_links)
+    for number in range(1, 200):
+        folder = tmp_path / str(number)
+        folder.mkdir()
+        harvest_of_one(folder)
+        if not full_at(number, lambda: cut_refresh(folder)):
+            return
+        cut_is_told(folder)
+    raise AssertionError("the run never ends")
 
 
 # --- a stop at each change of the disk ----------------------------------------
