@@ -170,3 +170,55 @@ def test_the_manifest_names_no_file_that_the_user_deleted(tmp_path):
     (tmp_path / "range.jsonl.kept-1").unlink()
     cli(Side, tmp_path, "--start", "5", "--end", "8")
     assert "kept_files" not in manifest(tmp_path)
+
+
+def test_a_sidecar_is_kept_also_when_the_checkpoint_was_moved_away(tmp_path):
+    cli(Side, tmp_path)
+    (tmp_path / "range_checkpoint.json").unlink()  # as the warning suggests
+    cli(Side, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert side(tmp_path / "side.jsonl.kept-1") == ["1", "2", "3", "4"]
+
+
+class Flaky(Range):
+    """No ids, and it can report a failed item."""
+
+    id_field = ""
+    failing = False
+
+    def fetch(self, cursor):
+        if self.failing:
+            self.item_failed(cursor)
+        return super().fetch(cursor)
+
+
+def kept(folder):
+    """The rows of each kept file below *folder*."""
+    return sorted(ids(path) for path in folder.rglob("range.jsonl.kept-*"))
+
+
+def stop_a_refresh_and_damage_its_checkpoint(folder):
+    cli(Flaky, folder)
+    cli(Flaky, folder, "--refresh", "--start", "5", "--end", "8", "--limit", "2")
+    (folder / "range.refresh" / "range_checkpoint.json").write_text("{")
+
+
+def test_a_kept_file_of_the_refresh_folder_replaces_no_kept_file(tmp_path, caplog):
+    stop_a_refresh_and_damage_its_checkpoint(tmp_path)
+    cli(Flaky, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert kept(tmp_path) == [["1", "2", "3", "4"], ["5", "6"]]
+    names = manifest(tmp_path)["kept_files"]
+    assert [ids(tmp_path / name) for name in names] == [["5", "6"], ["1", "2", "3", "4"]]
+    assert f"the old file is now {names[1]} (" in caplog.text
+
+
+def test_a_refresh_that_starts_again_removes_no_kept_file(tmp_path, monkeypatch):
+    stop_a_refresh_and_damage_its_checkpoint(tmp_path)
+    monkeypatch.setattr(Flaky, "failing", True)
+    cli(Flaky, tmp_path, "--refresh", "--start", "5", "--end", "8")
+    monkeypatch.setattr(Flaky, "failing", False)
+    cli(Flaky, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert ["5", "6"] in kept(tmp_path)
+    assert list(tmp_path.glob("range_checkpoint.json.damaged-*"))
