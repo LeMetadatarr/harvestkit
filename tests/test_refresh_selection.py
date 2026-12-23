@@ -5,6 +5,7 @@ import logging
 import pytest
 
 from harvestkit import Source, run_cli
+from harvestkit.checkpoint import append_rows
 
 
 class Range(Source):
@@ -123,3 +124,49 @@ def test_the_manifest_names_the_kept_files_and_the_warning_their_size(tmp_path, 
     cli(Range, tmp_path, "--start", "5", "--end", "8")
     cli(Range, tmp_path, "--refresh", "--start", "5", "--end", "8")
     assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1"]
+
+
+class Side(Declared):
+    """Writes a second file, one row for each row of the dataset."""
+
+    sidecars = ("side",)
+
+    def fetch(self, cursor):
+        rows, stop = super().fetch(cursor)
+        append_rows("side", [{"of": row["id"]} for row in rows], self._output_dir)
+        return rows, stop
+
+
+def side(path):
+    return [json.loads(line)["of"] for line in path.read_text().splitlines()]
+
+
+def test_a_refresh_of_another_range_keeps_a_copy_of_a_sidecar(tmp_path, caplog):
+    cli(Side, tmp_path)
+    cli(Side, tmp_path, "--refresh", "--start", "5", "--end", "8")
+
+    assert side(tmp_path / "side.jsonl") == ["5", "6", "7", "8"]
+    assert side(tmp_path / "side.jsonl.kept-1") == ["1", "2", "3", "4"]
+    assert "side.jsonl.kept-1" in caplog.text
+    assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1", "side.jsonl.kept-1"]
+
+
+def test_a_refresh_of_the_same_range_keeps_no_copy_of_a_sidecar(tmp_path, monkeypatch):
+    cli(Side, tmp_path)
+    monkeypatch.setattr(Side, "gone", (2,))
+    cli(Side, tmp_path, "--refresh")
+
+    assert not list(tmp_path.glob("*.kept-*"))
+
+
+def test_the_manifest_names_no_file_that_the_user_deleted(tmp_path):
+    cli(Side, tmp_path)
+    cli(Side, tmp_path, "--refresh", "--start", "5", "--end", "8")
+    (tmp_path / "side.jsonl.kept-1").unlink()
+
+    cli(Side, tmp_path, "--start", "5", "--end", "8")
+    assert manifest(tmp_path)["kept_files"] == ["range.jsonl.kept-1"]
+
+    (tmp_path / "range.jsonl.kept-1").unlink()
+    cli(Side, tmp_path, "--start", "5", "--end", "8")
+    assert "kept_files" not in manifest(tmp_path)
