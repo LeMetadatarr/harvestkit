@@ -457,6 +457,19 @@ def test_a_dataset_shorter_than_its_checkpoint_stops_the_run(tmp_path, id_field,
     _Source().run(tmp_path)  # the gap is recorded, so it is not reported again
 
 
+def test_the_command_line_keeps_the_accept_gap_of_the_source(tmp_path):
+    class _Source(_TwoPages):
+        pass
+
+    _Source().run(tmp_path, limit=2)
+    path = tmp_path / "two_pages.jsonl"
+    path.write_bytes(path.read_bytes()[:-2])
+    _Source.accept_gap = True
+
+    run_cli(_Source, ["--output", str(tmp_path)])
+    assert [r["id"] for r in _read_rows(tmp_path, "two_pages")][-2:] == ["3", "4"]
+
+
 def test_a_complete_harvest_with_lost_rows_is_not_reported_as_complete(tmp_path):
     _TwoPages().run(tmp_path)
     path = tmp_path / "two_pages.jsonl"

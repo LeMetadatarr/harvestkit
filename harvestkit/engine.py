@@ -693,7 +693,8 @@ def run_cli(source_cls: type, argv: Optional[List[str]] = None) -> int:
         for name in (LOG.name, "harvestkit", package):
             logging.getLogger(name).setLevel(logging.DEBUG)
     source = source_cls(delay=args.delay)
-    source.accept_gap = args.accept_gap
+    if args.accept_gap:
+        source.accept_gap = True
     source.configure(args)
     output = Path(args.output)
     if not args.refresh:
