@@ -6,8 +6,10 @@ See docs/testkit.md for a complete client test.
 """
 from __future__ import annotations
 
+import copy
 import json
 import logging
+import pickle
 import re
 import reprlib
 import socket
@@ -69,7 +71,9 @@ _TRANSPORT = ("refused", "time limit", "cut body")
 #: Cases that send the good reply, or a part of it.
 _OWN_BODY = (*_TRANSPORT, "half body")
 _CONTRACT = ("NotFound", "Unavailable", "AccessDenied", "UnreadableReply")
-_RULES = ("R1", "R3", "E1", "E4", "Q1")
+_RULES = ("R1", "R3", "E1", "E4", "Q1", "copy")
+_COPIES = (("pickle", lambda exc: pickle.loads(pickle.dumps(exc))),
+           ("copy.copy", copy.copy), ("copy.deepcopy", copy.deepcopy))
 
 
 class Received(NamedTuple):
@@ -437,6 +441,35 @@ def _contract_names(exc: Exception, errors: Any) -> set[str]:
     return set()
 
 
+def _facts(exc: BaseException) -> dict[str, str]:
+    """What a copy of an error must keep, as text without memory addresses."""
+    facts = {"class": type(exc), "str": str(exc), "args": exc.args,
+             "status": getattr(exc, "status", "absent"),
+             "retry_after": getattr(exc, "retry_after", "absent")}
+    return {key: re.sub(r" at 0x[0-9a-f]+", "", repr(value))
+            for key, value in facts.items()}
+
+
+def _copy_breaks(label: str, exc: Exception) -> list[str]:
+    before, found = _facts(exc), {}
+    for how, make in _COPIES:
+        try:
+            after = _facts(make(exc))
+        except Exception as error:
+            text = engine.redact(str(error))[:120]
+            lost = f"all of it: {how} raised {type(error).__name__}: {text}"
+        else:
+            changed = [key for key in before if before[key] != after[key]]
+            if not changed:
+                continue
+            lost = f"{', '.join(changed)} after"
+        found.setdefault(lost, []).append(how)
+    raised = type(exc).__name__
+    return [f"copy [{label}]: {raised} loses {lost}"
+            + (f" {', '.join(how)}" if lost.endswith(" after") else "")
+            for lost, how in found.items()]
+
+
 def _wrong_error(name: str, label: str, exc: Exception, errors: Any) -> list[str]:
     case = CASES[name]
     due = case.error.split("|")
@@ -444,7 +477,7 @@ def _wrong_error(name: str, label: str, exc: Exception, errors: Any) -> list[str
     if not _contract_names(exc, errors).intersection(due):
         text = engine.redact(str(exc))[:120]
         return [f"E1 [{label}]: raised {raised} instead of {_due(name)}: {text!r}"]
-    breaks = []
+    breaks = _copy_breaks(label, exc)
     # An error of requests that reaches the caller is the reason itself. A class
     # of the client that inherits one (E6) is not.
     wrapped = not type(exc).__module__.startswith("requests")

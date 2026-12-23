@@ -95,6 +95,7 @@ must send a request to the site, else the check raises `ValueError`.
 | E1 | The call raises another class. Or `__cause__` is empty for `refused`, `time limit` or `cut body`, or when an error of `requests` was the reason. |
 | E4 | `Unavailable` has no `status` or `retry_after`, or a wrong value. |
 | Q1 | The call takes more than twice the time limit plus 0.3 seconds. |
+| copy | The error changes, or raises, in `pickle`, `copy.copy` or `copy.deepcopy`. See [Errors that are copied](#errors-that-are-copied). |
 
 A client that does not time out gets a Q1 break and no R1 break. In a strict
 `xfail` test, add `raises=AssertionError`, so that an error in the setup of
@@ -136,6 +137,36 @@ it again in `restore_cursor` (see [dataset.md](dataset.md)). If it does not,
 the check reports the `MissingParameterError` of the next run. The source must
 write through the engine. If the run appends no rows or saves no checkpoint
 there, the check raises `ValueError`.
+
+## Errors that are copied
+
+A process pool pickles an error to give it to the caller. To copy an exception,
+Python calls its class again with `args`, and then restores its attributes. So
+`args` must be a valid call of the class.
+
+This class fails: the copy gets the finished message as `what`, and wraps it a
+second time.
+
+```py
+class Unavailable(Exception):
+    def __init__(self, what, status=None):
+        super().__init__(f"{what}: no reply")
+        self.status = status
+```
+
+This class passes:
+
+```py
+class Unavailable(Exception):
+    def __init__(self, message, status=None, retry_after=None):
+        super().__init__(message)
+        self.status, self.retry_after = status, retry_after
+```
+
+`check_failures` and `check_search_stops` compare the class, `str`, `args`,
+`status` and `retry_after` of the error and of each copy. `skip=("copy",)` turns
+the rule off. The class of an error must be at the top level of its module,
+where `pickle` can find it.
 
 ## What the kit does not check
 
