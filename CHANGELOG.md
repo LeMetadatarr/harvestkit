@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.2.0a1](https://github.com/LeMetadatarr/harvestkit/tree/0.2.0a1) (2026-12-23)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.5a1...0.2.0a1)
+
+**Merged pull requests:**
+
+- feat: add a manifest, a safe refresh and atomic state files [\#18](https://github.com/LeMetadatarr/harvestkit/pull/18) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.1.5a1](https://github.com/LeMetadatarr/harvestkit/tree/0.1.5a1) (2026-12-23)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.1.4a1...0.1.5a1)

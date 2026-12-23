@@ -13,7 +13,8 @@ import pytest
 import requests
 from urllib.parse import quote, unquote_plus
 
-from harvestkit.engine import MissingParameterError, PaginatedJSONSource, _storable, redact
+from harvestkit.credentials import _storable
+from harvestkit.engine import MissingParameterError, PaginatedJSONSource, redact
 
 KEY = "DUMMYSECRET123"
 
@@ -379,9 +380,9 @@ SECRET_CASES = [f"https://api.example.org/x?page=2&{name}={value}"
                 for name in KEY_NAMES + ["token", "password", "sig"] for value in VALUES]
 SECRET_CASES += [f"https://api.example.org/x?session={KEY}",
                  f"https://api.example.org/v1/{TOKEN}/feed", f"/v1/{TOKEN}/feed",
-                 f"https://user:hunter@api.example.org/x", "//user:hunter@api.example.org/x",
+                 "https://user:hunter@api.example.org/x", "//user:hunter@api.example.org/x",
                  "//hunter@api.example.org/x?page=2",
-                 f"https://api.example.org/x#access_token=hunter"]
+                 "https://api.example.org/x#access_token=hunter"]
 INNER = "https://api.example.org/y?page=3&api_key=hunter"
 for depth in range(1, 13):
     INNER = quote(INNER, safe="")

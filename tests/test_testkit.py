@@ -4,6 +4,8 @@ from __future__ import annotations
 import json
 import logging
 import socket
+import threading
+import time
 import urllib.request
 from types import SimpleNamespace
 
@@ -12,7 +14,7 @@ import requests
 from requests.adapters import HTTPAdapter
 from urllib3.util import Retry
 
-from harvestkit import Source, engine
+from harvestkit import Source, engine, testkit
 from harvestkit.testkit import (
     CASES,
     FakeSite,
@@ -478,6 +480,34 @@ def test_everywhere_takes_over_sessions_and_refuses_the_network(site):
     assert (requests.Session.send, socket.socket.connect) == (send, connect)
 
 
+def test_two_threads_that_enter_everywhere_together_are_patched(monkeypatch):
+    class SlowList(list):
+        def append(self, site):  # the other thread gets here before the count
+            super().append(site)
+            time.sleep(0.05)
+
+    send = HTTPAdapter.send
+    monkeypatch.setattr(HTTPAdapter, "send", send)  # undone if the test fails
+    monkeypatch.setattr(testkit, "_SITES", SlowList())
+    start, inside = threading.Barrier(2, timeout=5), threading.Barrier(2, timeout=5)
+    patched = []
+
+    def enter():
+        with FakeSite() as site:
+            start.wait()
+            with site.everywhere():
+                patched.append(HTTPAdapter.send is not send)
+                inside.wait()
+
+    threads = [threading.Thread(target=enter) for _ in range(2)]
+    for thread in threads:
+        thread.start()
+    for thread in threads:
+        thread.join(10)
+    assert patched == [True, True]
+    assert HTTPAdapter.send is send
+
+
 class Paged(Client):
     """Reads pages until one says that no other page follows."""
 
@@ -669,9 +699,6 @@ def test_a_source_that_cannot_restore_its_cursor(tmp_path):
             "MissingParameterError: ") in str(caught.value)
 
 
-@pytest.mark.xfail(strict=True, raises=AssertionError, reason=(
-    "private_url: the checkpoint keeps only the host of a URL cursor, so the "
-    "position is lost and a stopped export cannot continue"))
 def test_an_export_with_a_private_url_cursor_survives_every_stop(tmp_path):
     class Private(Pages):
         private_url = True

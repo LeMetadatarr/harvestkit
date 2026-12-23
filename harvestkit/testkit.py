@@ -154,15 +154,17 @@ class FakeSite:
         transport changes. Any other socket that leaves this machine raises
         RealNetworkRefused.
         """
-        _SITES.append(self)
-        if len(_SITES) == 1:
-            _PATCHES.extend(_take_over())
+        with _PATCHING:
+            _SITES.append(self)
+            if len(_SITES) == 1:
+                _PATCHES.extend(_take_over())
         try:
             yield self
         finally:
-            _SITES.remove(self)
-            while _PATCHES and not _SITES:
-                _PATCHES.pop().stop()
+            with _PATCHING:
+                _SITES.remove(self)
+                while _PATCHES and not _SITES:
+                    _PATCHES.pop().stop()
 
     def _find(self, url: str) -> list | None:
         """The status, headers and body of the newest reply that matches *url*."""
@@ -193,6 +195,8 @@ _SEND = HTTPAdapter.send
 # The sites inside everywhere(), and the patches that they share.
 _SITES: list[FakeSite] = []
 _PATCHES: list = []
+# Held while a block enters or ends, so that two threads do not both skip the patches.
+_PATCHING = threading.Lock()
 
 
 def _take_over() -> list:
