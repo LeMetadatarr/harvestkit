@@ -31,6 +31,28 @@ run with an error, also after a complete harvest. To start again, delete the
 dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`, or
 set `accept_gap = True` on the source.
 
+### Credentials in a cursor
+
+The checkpoint leaves out these parts of a cursor, and names them in `omitted`:
+
+- the userinfo of a URL
+- a query parameter of a URL, or a key of a dict cursor at any depth, with one of
+  these names: `apikey`, `accesskey`, `secretkey`, `privatekey`, `accesstoken`,
+  `refreshtoken`, `authtoken`, `clientsecret`, `secret`, `password`, `passwd`,
+  `authorization`, `jwt`, `sig`, `signature`. A URL query also loses `key`.
+- with `private_url`, all that follows the host of a URL
+
+Names are compared in lower case, without `-`, `_` and `$`. All other values are
+stored as they are: **a key under another name in a cursor is stored unless the
+source declares it** in `secret_params`, a tuple of names.
+
+A source that needs the omitted parts at a resume adds them in
+`restore_cursor()`. By default the run stops with `MissingParameterError`.
+
+Log lines and request errors hide more: they mask each name and path segment
+that can be a secret. A source that calls `requests` itself, not `get_json()` or
+`get_text()`, must pass its error texts through `harvestkit.redact()`.
+
 ## Dataset format
 
 Files are line-delimited JSON (JSONL). UTF-8 encoding. One row per upstream
@@ -89,6 +111,10 @@ class TVMazeShows(PaginatedJSONSource):
 if __name__ == "__main__":
     run_cli(TVMazeShows)
 ```
+
+`-v` of `run_cli` shows the debug lines of `harvestkit` and of your package only,
+because those of `urllib3` and `curl_cffi` print each URL with its key. If you
+set up logging without `run_cli`, keep those two loggers above `DEBUG`.
 
 Run from the command line:
 

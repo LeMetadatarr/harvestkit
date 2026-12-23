@@ -6,6 +6,7 @@ for the full API description.
 """
 
 from harvestkit.engine import (
+    MissingParameterError,
     PaginatedHTMLSource,
     PaginatedJSONSource,
     PartitionedJSONSource,
@@ -15,6 +16,7 @@ from harvestkit.engine import (
     all_sources,
     deep_get,
     get_source,
+    redact,
     register,
     run_cli,
 )
@@ -26,11 +28,13 @@ __all__ = [
     "PaginatedJSONSource",
     "PartitionedJSONSource",
     "PaginatedHTMLSource",
+    "MissingParameterError",
     "register",
     "get_source",
     "all_sources",
     "run_cli",
     "deep_get",
+    "redact",
     "Throttle",
     "publish",
     "__version__",
