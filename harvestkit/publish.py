@@ -21,7 +21,7 @@ Options:
     --private            Create/keep the dataset private (default: private)
     --public             Make the dataset public
     --token TOKEN        HF token (default: reads HF_TOKEN env or huggingface-cli login)
-    --require-complete   Refuse a dataset that is not complete
+    --require-complete   Refuse a dataset that is partial, or whose state is unknown
     --dry-run            Parse + validate but don't push
 
 Requirements:
@@ -41,7 +41,7 @@ from pathlib import Path
 from typing import Any, Dict, Iterable, Iterator, Optional
 
 from harvestkit.checkpoint import count_rows, default_output_dir
-from harvestkit.manifest import only_cut, why_partial
+from harvestkit.manifest import only_cut, state_unknown, why_partial
 
 LOG = logging.getLogger("metadatarr.scrapers")
 
@@ -281,19 +281,24 @@ def _check_card(card: str, license: str, license_name: Optional[str],
 _STATE_BLOCK = re.compile(r"<!-- state -->.*?<!-- /state -->\n?", re.S)
 
 
-def _state_block(partial: str) -> str:
-    """The lines of a card that give the state of the dataset."""
-    text = (f"**State**: partial, the harvest did not collect all. {partial}" if partial
-            else "**State**: complete")
+def _state_block(partial: Optional[str]) -> str:
+    """The lines of a card that give the state of the dataset. *partial* says why
+    it is partial, "" is complete and None is unknown."""
+    if partial is None:
+        text = "**State**: unknown. No manifest or checkpoint says whether the harvest collected all."
+    elif partial:
+        text = f"**State**: partial, the harvest did not collect all. {partial}"
+    else:
+        text = "**State**: complete"
     return f"<!-- state -->\n{text}\n<!-- /state -->\n"
 
 
-def _card_with_state(card: str, partial: str) -> str:
+def _card_with_state(card: str, partial: Optional[str]) -> str:
     """An existing *card* with the state. A card that never had one gets it only
-    for a partial dataset."""
+    when the dataset is not known to be complete."""
     if _STATE_BLOCK.search(card):
         return _STATE_BLOCK.sub(lambda _: _state_block(partial), card, count=1)
-    if not partial:
+    if partial == "":
         return card
     return f"{card.rstrip()}\n\n{_state_block(partial)}"
 
@@ -305,7 +310,7 @@ def _make_dataset_card(name: str, repo_id: str, collection: str, n_rows: int,
                        source_name: Optional[str] = None,
                        source_url: Optional[str] = None,
                        attribution: Optional[str] = None,
-                       partial: str = "") -> str:
+                       partial: Optional[str] = "") -> str:
     fields = "\n".join(f"- `{k}`" for k in sample.keys())
     collection_url = f"https://huggingface.co/collections/LeData/{collection}"
 
@@ -332,7 +337,7 @@ scraper `{name}`.
 Part of the [{collection}]({collection_url}) collection.
 
 **Rows**: {n_rows:,}
-{_state_block(partial) if partial else ""}
+{"" if partial == "" else _state_block(partial)}
 ## Fields
 
 {fields}
@@ -375,8 +380,9 @@ def publish(
 
     The card is uploaded before the data, so no data is up without a licence.
 
-    A partial dataset is pushed with a warning, and the card says so. With
-    ``require_complete`` it raises ``ValueError`` before any upload.
+    A partial dataset is pushed with a warning, and the card says so. So is one
+    with no manifest or checkpoint, as "state unknown". With ``require_complete``
+    both raise ``ValueError`` before any request.
     """
     if license or not dry_run:
         _check_license(license, license_name, license_link)
@@ -389,6 +395,14 @@ def publish(
     jsonl_path = output_dir / f"{name}.jsonl"
     if not jsonl_path.exists():
         raise FileNotFoundError(f"No JSONL file found at {jsonl_path}")
+    unknown = state_unknown(name, output_dir)
+    if unknown:
+        text = (f"the state of the dataset {name} is unknown: no manifest or checkpoint "
+                "says whether it is complete")
+        if require_complete:
+            raise ValueError(f"{text}. To publish it anyway, leave out --require-complete "
+                             "(require_complete=False).")
+        LOG.warning("%s", text)
     reason = why_partial(name, output_dir)
     if reason and require_complete:
         advice = "Complete the harvest."
@@ -399,7 +413,8 @@ def publish(
         raise ValueError(f"the dataset {name} is partial: {reason}. {advice}")
     if reason:
         LOG.warning("the dataset %s is partial: %s", name, reason)
-    partial = why_partial(name, output_dir, ids=False)  # no item ids in the card
+    # no item ids in the card
+    partial = None if unknown else why_partial(name, output_dir, ids=False)
 
     n_rows = count_rows(name, output_dir)
     print(f"Loading {n_rows:,} rows from {jsonl_path} …", flush=True)
@@ -499,7 +514,7 @@ def main() -> None:
     ap.add_argument("--public", dest="private", action="store_false")
     ap.add_argument("--token", default=os.environ.get("HF_TOKEN"))
     ap.add_argument("--require-complete", action="store_true",
-                    help="refuse a dataset that is not complete")
+                    help="refuse a dataset that is partial, or whose state is unknown")
     ap.add_argument("--dry-run", action="store_true")
     args = ap.parse_args()
 
