@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.1a1](https://github.com/LeMetadatarr/harvestkit/tree/0.5.1a1) (2026-12-24)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.5.0a1...0.5.1a1)
+
+**Merged pull requests:**
+
+- fix: say that the state is unknown when no manifest or checkpoint tells it [\#39](https://github.com/LeMetadatarr/harvestkit/pull/39) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.5.0a1](https://github.com/LeMetadatarr/harvestkit/tree/0.5.0a1) (2026-12-23)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.4.1a1...0.5.0a1)
