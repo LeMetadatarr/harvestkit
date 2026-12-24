@@ -37,7 +37,7 @@ publish("shows", license="cc-by-nc-sa-4.0", source_name="Example", source_url="h
 | `--repo` | `{org}/{collection}-{name}` | Repo id. `_` in the name becomes `-` |
 | `--public` | private | Make a new repo public. The visibility of a repo that exists does not change, so a push to a public repo is public |
 | `--token` | `HF_TOKEN`, or the saved login | Hugging Face token |
-| `--require-complete` | off | Refuse a partial dataset |
+| `--require-complete` | off | Refuse a dataset that is partial, or whose state is unknown |
 
 ## Licence
 
@@ -45,9 +45,11 @@ harvestkit chooses no licence, because it depends on the terms of the source. Pa
 
 ## Card
 
-The card goes up before the data. When the repo has a card, `publish` changes only its licence keys and its state lines. A card without state lines gets them only for a partial dataset. The row count and the field list stay as they are, and the source options are not written: edit the card for those. A header that does not parse as YAML, or that still states another licence after the change, raises before any upload. A new card has the row count, the field list and the source.
+The card goes up before the data. When the repo has a card, `publish` changes only its licence keys and its state lines. A card without state lines gets them only when the dataset is partial or its state is unknown. The row count and the field list stay as they are, and the source options are not written: edit the card for those. A header that does not parse as YAML, or that still states another licence after the change, raises before any upload. A new card has the row count, the field list and the source.
 
 A partial dataset is pushed with a warning, and the card says that it is partial. A file with fewer rows than the manifest records is partial also. Without a manifest, the checkpoints decide.
+
+With no manifest and no checkpoint, nothing says whether the dataset is whole. `publish` then warns "state unknown", and the card says that the state is unknown. With `--require-complete` it raises before any request.
 
 ---
 [← Prev](dataset.md) · [Home](index.md) · [Next →](credentials.md)

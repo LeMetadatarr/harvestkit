@@ -190,6 +190,11 @@ def only_cut(dataset: str, output_dir: Path) -> bool:
     return reasons == {"cut"} and not _rows_missing(dataset, output_dir)
 
 
+def state_unknown(dataset: str, output_dir: Path) -> bool:
+    """True when no manifest and no checkpoint says whether *dataset* is whole."""
+    return not _all_sources(dataset, output_dir)
+
+
 def why_partial(dataset: str, output_dir: Path, ids: bool = True) -> str:
     """Why *dataset* is not complete, or "". The checkpoints tell what an older
     version did not write in a manifest."""

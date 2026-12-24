@@ -83,6 +83,7 @@ def hub(tmp_path, monkeypatch):
                             file_exists=lambda repo_id, filename, **kw: filename in calls.files))
     monkeypatch.setitem(sys.modules, "pyarrow", types.ModuleType("pyarrow"))
     (tmp_path / "shows.jsonl").write_text(json.dumps({"title": "A"}) + "\n")
+    (tmp_path / "shows_checkpoint.json").write_text(json.dumps({"dataset": "shows", "cursor": None}))
     return calls
 
 
@@ -234,3 +235,50 @@ def test_a_card_that_would_state_another_licence_stops_before_any_upload(hub, he
         publish_dataset("shows", output_dir=hub.dir, license="mit")
     assert hub.pushed == []
     assert hub.files == {"README.md": card}
+
+
+def _forget_state(hub):
+    (hub.dir / "shows_checkpoint.json").unlink()
+
+
+@pytest.mark.parametrize("card", [None, EDITED], ids=["new-card", "old-card"])
+def test_a_dataset_with_no_manifest_or_checkpoint_is_published_as_unknown(hub, caplog, card):
+    _forget_state(hub)
+    if card:
+        hub.files["README.md"] = card
+    publish_dataset("shows", output_dir=hub.dir, license="mit")
+    assert hub.pushed == ["LeData/media-metadata-shows"]
+    assert "**State**: unknown. There is no record of whether the collection was finished" in hub.files["README.md"]
+    assert "partial" not in hub.files["README.md"]
+    assert "the state of the dataset shows is unknown" in caplog.text
+    assert "partial" not in caplog.text
+
+
+def test_require_complete_refuses_an_unknown_state_before_any_request(hub, monkeypatch):
+    _forget_state(hub)
+
+    def request(*args, **kwargs):
+        raise AssertionError("a request went out")
+
+    monkeypatch.setattr(publish_module, "_hf_hub", types.SimpleNamespace(
+        file_exists=request, hf_hub_download=request, create_repo=request, upload_file=request))
+    with pytest.raises(ValueError, match="the state of the dataset shows is unknown"):
+        publish_dataset("shows", output_dir=hub.dir, license="mit", require_complete=True)
+    assert hub.pushed == []
+
+
+def test_missing_rows_are_partial_also_when_the_manifest_names_no_source(hub):
+    _forget_state(hub)
+    (hub.dir / "shows_manifest.json").write_text(json.dumps({"dataset": "shows", "rows": 9}))
+    publish_dataset("shows", output_dir=hub.dir, license="mit")
+    assert "**State**: partial" in hub.files["README.md"]
+
+
+def test_a_known_state_takes_the_place_of_unknown_on_the_card(hub):
+    _forget_state(hub)
+    publish_dataset("shows", output_dir=hub.dir, license="mit")
+    (hub.dir / "shows_manifest.json").write_text(json.dumps(
+        {"dataset": "shows", "state": "complete", "sources": {"shows": {"state": "complete"}}}))
+    publish_dataset("shows", output_dir=hub.dir, license="mit", require_complete=True)
+    assert "**State**: complete" in hub.files["README.md"]
+    assert "unknown" not in hub.files["README.md"]
