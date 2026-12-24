@@ -285,7 +285,8 @@ def _state_block(partial: Optional[str]) -> str:
     """The lines of a card that give the state of the dataset. *partial* says why
     it is partial, "" is complete and None is unknown."""
     if partial is None:
-        text = "**State**: unknown. No manifest or checkpoint says whether the harvest collected all."
+        text = ("**State**: unknown. There is no record of whether the collection was finished, "
+                "so rows can be missing.")
     elif partial:
         text = f"**State**: partial, the harvest did not collect all. {partial}"
     else:
@@ -395,7 +396,8 @@ def publish(
     jsonl_path = output_dir / f"{name}.jsonl"
     if not jsonl_path.exists():
         raise FileNotFoundError(f"No JSONL file found at {jsonl_path}")
-    unknown = state_unknown(name, output_dir)
+    reason = why_partial(name, output_dir)
+    unknown = not reason and state_unknown(name, output_dir)
     if unknown:
         text = (f"the state of the dataset {name} is unknown: no manifest or checkpoint "
                 "says whether it is complete")
@@ -403,7 +405,6 @@ def publish(
             raise ValueError(f"{text}. To publish it anyway, leave out --require-complete "
                              "(require_complete=False).")
         LOG.warning("%s", text)
-    reason = why_partial(name, output_dir)
     if reason and require_complete:
         advice = "Complete the harvest."
         if only_cut(name, output_dir):
