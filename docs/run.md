@@ -98,7 +98,11 @@ The checkpoint and the manifest are each replaced in one step. A run flushes its
 
 A dataset that holds fewer rows or bytes than its checkpoint records stops the run with `MissingDataError`, also after a complete harvest. To start again, move away the dataset file and the checkpoint. To go on with the gap, pass `--accept-gap`. Or set `accept_gap = True` on the source. It works with `run()` and on the command line.
 
-For a source without an `id_field`, a dataset with rows and no checkpoint is renamed to `{name}.jsonl.kept-1`, with a warning, and the harvest starts from its first page. This also applies to rows that you put in the file before the first run. To add rows to such a dataset, do not move its checkpoint. A dataset with a checkpoint of another source stays, and the run adds its rows. A source with an `id_field` keeps the file and drops the rows that it has.
+For a source without an `id_field`, rows that no checkpoint records are renamed to `{name}.jsonl.kept-1`, or the next free number, with a warning, and the harvest starts from its first page. This applies when the checkpoint is gone, and to rows that you put in the file before the first run. A checkpoint of a run that stopped before its first page records no rows. To add rows to such a dataset, do not move its checkpoint. A checkpoint of another source that records rows keeps the file, and the run adds its rows. A source with an `id_field` keeps the file and drops the rows that it has.
+
+The manifest names the kept file in `kept_files`. If the run then stops before its first page, the old rows are only in the `.kept-N` file. To get them back, rename that file to `{name}.jsonl`. The next run renames it again unless you also put back its checkpoint.
+
+If the dataset file is a link, the link is renamed. The file that it points to does not change, and the new dataset is a plain file in the output folder.
 
 A damaged checkpoint or manifest does not stop a run. The file is renamed to `<file>.damaged-1`, with a warning. For a damaged checkpoint the source starts again from its first page and drops the rows that the dataset has. When the rows cannot be told apart by id, the dataset is renamed to `{name}.jsonl.kept-1` and is collected again. A damaged manifest is written again from the checkpoints. No row is deleted.
 

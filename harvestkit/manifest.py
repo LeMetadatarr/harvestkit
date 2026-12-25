@@ -141,6 +141,17 @@ def report(dataset: str, output_dir: Path, feeding: Iterable[str],
     _write(dataset, source_states(dataset, output_dir, feeding, expected), output_dir, rows)
 
 
+def note_kept(dataset: str, output_dir: Path, name: str) -> None:
+    """Record that the file *name* holds the rows that the dataset had."""
+    old = read_manifest(dataset, output_dir)
+    manifest = {"dataset": dataset, "sources": {}, **old, "state": "partial",
+                "kept_files": sorted({*old.get("kept_files", ()), name})}
+    manifest.pop("rows", None)
+    manifest.pop("kept_rows", None)
+    write_atomic(_manifest_path(dataset, output_dir),
+                 json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")
+
+
 def mark_started(name: str, dataset: str, output_dir: Path) -> None:
     """Record, before the first fetch, that source *name* feeds *dataset*."""
     ckpt = read_json(_ckpt_path(name, output_dir))

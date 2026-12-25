@@ -2,10 +2,11 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
-from harvestkit import engine
+from harvestkit import checkpoint, engine
 from harvestkit.engine import Source
 
 PAGES = {0: ["a", "b"], 1: ["c", "d"], 2: ["e"]}
@@ -178,3 +179,126 @@ def test_a_refresh_folder_without_its_checkpoint_is_collected_again(tmp_path):
 
     assert letters(tmp_path / "lines.jsonl") == WHOLE
     assert letters(tmp_path / "lines.jsonl.kept-1") == ["a", "b"]
+
+
+class Refused(Lines):
+    def fetch(self, cursor):
+        raise ConnectionError("refused")
+
+
+def refused(folder):
+    with pytest.raises(ConnectionError):
+        Refused().run(folder)
+
+
+def test_old_rows_put_back_after_a_refused_run_are_not_doubled(tmp_path):
+    Lines().run(tmp_path)
+    (tmp_path / "lines_checkpoint.json").unlink()
+    refused(tmp_path)
+    (tmp_path / "lines.jsonl.kept-1").rename(tmp_path / "lines.jsonl")
+
+    assert Lines().run(tmp_path) == 5
+
+    assert letters(tmp_path / "lines.jsonl") == WHOLE
+    assert letters(tmp_path / "lines.jsonl.kept-1") == WHOLE
+
+
+def test_a_checkpoint_of_a_refused_run_of_an_earlier_release_records_no_row(tmp_path):
+    (tmp_path / "lines.jsonl").write_text('{"t": "a"}\n')
+    (tmp_path / "lines_checkpoint.json").write_text('{"dataset": "lines"}')
+
+    assert Lines().run(tmp_path) == 5
+
+    assert letters(tmp_path / "lines.jsonl") == WHOLE
+
+
+def test_rows_put_there_after_a_first_refused_run_are_set_aside(tmp_path):
+    refused(tmp_path)
+    (tmp_path / "lines.jsonl").write_text('{"t": "mine"}\n')
+
+    assert Lines().run(tmp_path) == 5
+
+    assert letters(tmp_path / "lines.jsonl") == WHOLE
+    assert letters(tmp_path / "lines.jsonl.kept-1") == ["mine"]
+
+
+def test_a_refused_run_of_another_source_does_not_keep_the_file(tmp_path):
+    class First(Lines):
+        name = "first"
+        dataset_name = "shared"
+
+    class Other(Refused):
+        name = "other"
+        dataset_name = "shared"
+
+    with pytest.raises(ConnectionError):
+        Other().run(tmp_path)
+    (tmp_path / "shared.jsonl").write_text('{"t": "mine"}\n')
+
+    assert First().run(tmp_path) == 5
+
+
+def test_a_run_killed_in_its_first_page_keeps_its_file(tmp_path, monkeypatch):
+    save = engine.save_checkpoint
+
+    def killed(name, state, output_dir):
+        if "cursor" in state:
+            raise KeyboardInterrupt
+        save(name, state, output_dir)
+
+    monkeypatch.setattr(engine, "save_checkpoint", killed)
+    with pytest.raises(KeyboardInterrupt):
+        Lines().run(tmp_path)
+    monkeypatch.setattr(engine, "save_checkpoint", save)
+
+    assert Lines().run(tmp_path) == 5
+
+    assert letters(tmp_path / "lines.jsonl") == WHOLE
+    assert not list(tmp_path.glob("*.kept-*"))
+
+
+def test_the_manifest_still_names_the_kept_file_after_two_refused_runs(tmp_path):
+    Lines().run(tmp_path)
+    (tmp_path / "lines_checkpoint.json").unlink()
+
+    refused(tmp_path)
+    refused(tmp_path)
+
+    manifest = json.loads((tmp_path / "lines_manifest.json").read_text())
+    assert manifest["kept_files"] == ["lines.jsonl.kept-1"]
+    assert manifest["state"] == "partial"
+
+
+@pytest.mark.parametrize("hard_links", [True, False])
+def test_a_name_taken_in_the_meantime_is_not_replaced(tmp_path, monkeypatch, hard_links):
+    (tmp_path / "f").write_text("mine")
+    (tmp_path / "f.kept-1").write_text("theirs")
+    free = checkpoint._free_name
+
+    def late(path, why):
+        monkeypatch.setattr(checkpoint, "_free_name", free)
+        return tmp_path / "f.kept-1"  # free when it was looked for
+
+    monkeypatch.setattr(checkpoint, "_free_name", late)
+    if not hard_links:
+        def link(*args, **kwargs):
+            raise PermissionError(1, "no hard links")
+
+        monkeypatch.setattr(os, "link", link)
+
+    assert checkpoint.set_aside(tmp_path / "f", "kept") == tmp_path / "f.kept-2"
+
+    assert (tmp_path / "f.kept-1").read_text() == "theirs"
+    assert (tmp_path / "f.kept-2").read_text() == "mine"
+    assert not (tmp_path / "f").exists()
+
+
+def test_a_link_as_the_dataset_file_is_renamed(tmp_path):
+    (tmp_path / "elsewhere").write_text('{"t": "mine"}\n')
+    (tmp_path / "lines.jsonl").symlink_to(tmp_path / "elsewhere")
+
+    assert Lines().run(tmp_path) == 5
+
+    assert (tmp_path / "lines.jsonl.kept-1").is_symlink()
+    assert not (tmp_path / "lines.jsonl").is_symlink()
+    assert (tmp_path / "elsewhere").read_text() == '{"t": "mine"}\n'
