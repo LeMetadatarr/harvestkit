@@ -252,6 +252,7 @@ def test_only_a_cut_line_is_removed_also_from_a_sidecar(tmp_path, last, kept):
     first = '{"id": "é"}\n'
     for file in ("letters", "letters_repeats"):
         (tmp_path / f"{file}.jsonl").write_text(first + last, encoding="utf-8")
+    (tmp_path / "letters_checkpoint.json").write_text("{}")
     make(sidecars=("letters_repeats",)).run(tmp_path)
     assert [r["id"] for r in rows(tmp_path)] == ["é", *kept, *"abcde"]
     assert [r["id"] for r in rows(tmp_path, "letters_repeats")] == ["é", *kept]

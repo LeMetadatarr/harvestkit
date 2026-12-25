@@ -47,6 +47,7 @@ from harvestkit.checkpoint import (
     dataset_size,
     default_output_dir,
     end_last_line,
+    has_rows,
     is_damaged,
     load_checkpoint,
     load_existing_ids,
@@ -58,6 +59,7 @@ from harvestkit.checkpoint import (
 from harvestkit.credentials import _loggable, _redact_exception, _storable, redact
 from harvestkit.manifest import (
     MAX_FAILED_IDS,
+    _checkpoints,
     _manifest_path,
     cut_names,
     finish_refresh,
@@ -234,7 +236,9 @@ class Source(ABC):
         rows whose :attr:`id_field` was already written. A complete harvest
         returns at once, with a warning that names the files to delete to
         harvest again. A dataset with less data than the checkpoint records
-        raises :class:`MissingDataError`, unless :attr:`accept_gap` is set.
+        raises :class:`MissingDataError`, unless :attr:`accept_gap` is set. With
+        no :attr:`id_field` and no checkpoint, the rows that the dataset has are
+        renamed to ``<file>.kept-N`` and the harvest starts from its first page.
 
         With *refresh* it collects all again into a folder of its own, and
         replaces the dataset only when that is complete. The next refresh
@@ -315,6 +319,21 @@ class Source(ABC):
                     "its first page", self.name, checkpoint.resolve(),
                     set_aside(checkpoint).name)
 
+    def _set_aside_unrecorded(self, dataset: str, output_dir: Path,
+                              feeding: Iterable[str]) -> None:
+        """Rename a dataset whose rows have no id and no checkpoint. Another
+        source's checkpoint keeps it: this one then adds to a shared file."""
+        # Rows first: another run saves its checkpoint before it writes one.
+        if self.id_field or not has_rows(dataset, output_dir):
+            return
+        if (_ckpt_path(self.name, output_dir).exists()
+                or any(_checkpoints(dataset, output_dir, feeding))):
+            return
+        data = _jsonl_path(dataset, output_dir)
+        LOG.warning("[%s] %s has rows and no checkpoint, it is now %s; the harvest "
+                    "starts from its first page", self.name, data.resolve(),
+                    set_aside(data, "kept").name)
+
     def _harvest(self, dataset: str, output_dir: Path, limit: int,
                  expected: Iterable[str] = ()) -> int:
         # Exposed so fetch() can resolve sidecar paths (cached bulk downloads,
@@ -324,6 +343,7 @@ class Source(ABC):
         self._cut.clear()
         self._set_aside_damaged(dataset, output_dir)
         feeding = self._feeding(dataset)
+        self._set_aside_unrecorded(dataset, output_dir, feeding)
         expected = {*expected, *self.sources_of_dataset()}
         # Checkpoint is keyed by `name`; the JSONL dataset by `dataset`.
         mark_started(self.name, dataset, output_dir)

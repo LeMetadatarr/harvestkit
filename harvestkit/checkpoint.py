@@ -234,6 +234,15 @@ def tail_ids(name: str, id_field: str, size: int, output_dir: Path) -> Set[str]:
     return ids
 
 
+def has_rows(name: str, output_dir: Path) -> bool:
+    """Whether the JSONL file has a row, or a part of one."""
+    path = _jsonl_path(name, output_dir)
+    if not path.exists():
+        return False
+    with open(path, "rb") as fh:
+        return any(line.strip() for line in fh)
+
+
 def count_rows(name: str, output_dir: Path) -> int:
     path = _jsonl_path(name, output_dir)
     if not path.exists():
