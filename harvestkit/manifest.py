@@ -109,6 +109,12 @@ def source_states(dataset: str, output_dir: Path, feeding: Iterable[str] = (),
     return dict(sorted(states.items()))
 
 
+def _holds_data(path: Path) -> bool:
+    """Whether *path* is a file that is not empty. A kill in :func:`set_aside`
+    can leave an empty one."""
+    return path.is_file() and path.stat().st_size > 0
+
+
 def _write(dataset: str, sources: Dict[str, Dict[str, Any]], output_dir: Path,
            rows: Optional[int] = None, kept: int = 0) -> None:
     states = {entry["state"] for entry in sources.values()}
@@ -120,7 +126,7 @@ def _write(dataset: str, sources: Dict[str, Dict[str, Any]], output_dir: Path,
     if kept or old.get("kept_rows"):
         manifest["kept_rows"] = kept or old["kept_rows"]
     kept_files = [name for name in old.get("kept_files", ())
-                  if (output_dir / name).exists()]
+                  if _holds_data(output_dir / name)]
     if kept_files:
         manifest["kept_files"] = kept_files
     if manifest != old:
@@ -409,7 +415,7 @@ def finish_refresh(dataset: str, output_dir: Path, id_field: str,
             *read_manifest(dataset, output_dir).get("kept_files", ()),
             *(p.relative_to(output_dir).as_posix()
               for name in written for p in output_dir.glob(f"{name}.kept-*"))}
-    kept = sorted(name for name in kept if (output_dir / name).exists())
+    kept = sorted(name for name in kept if _holds_data(output_dir / name))
     if kept:
         write_atomic(manifest, json.dumps(
             {**read_manifest(dataset, folder), "kept_files": kept},

@@ -67,27 +67,19 @@ def is_damaged(path: Path) -> bool:
 
 
 def set_aside(path: Path, why: str = "damaged") -> Path:
-    """Rename *path* to a free name beside it. No file is replaced, also when
-    another process takes a name at the same time."""
-    if path.is_dir():
-        target = _free_name(path, why)
-        os.replace(path, target)
-        return target
+    """Rename *path* to a free name beside it. No file with data is replaced,
+    also when another process takes a name at the same time."""
     while True:
         target = _free_name(path, why)
+        if path.is_dir():
+            break
         try:
-            try:
-                os.link(path, target, follow_symlinks=False)
-            except (FileExistsError, FileNotFoundError):
-                raise
-            except (OSError, NotImplementedError):  # no hard links here
-                open(target, "xb").close()  # takes the name
-                os.replace(path, target)
-                return target
+            open(target, "xb").close()  # takes the name
+            break
         except FileExistsError:
             continue
-        path.unlink(missing_ok=True)
-        return target
+    os.replace(path, target)
+    return target
 
 
 def _free_name(path: Path, why: str) -> Path:

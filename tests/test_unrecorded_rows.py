@@ -2,11 +2,11 @@
 from __future__ import annotations
 
 import json
-import os
 
 import pytest
 
 from harvestkit import checkpoint, engine
+from harvestkit import manifest as manifest_module
 from harvestkit.engine import Source
 
 PAGES = {0: ["a", "b"], 1: ["c", "d"], 2: ["e"]}
@@ -269,8 +269,7 @@ def test_the_manifest_still_names_the_kept_file_after_two_refused_runs(tmp_path)
     assert manifest["state"] == "partial"
 
 
-@pytest.mark.parametrize("hard_links", [True, False])
-def test_a_name_taken_in_the_meantime_is_not_replaced(tmp_path, monkeypatch, hard_links):
+def test_a_name_taken_in_the_meantime_is_not_replaced(tmp_path, monkeypatch):
     (tmp_path / "f").write_text("mine")
     (tmp_path / "f.kept-1").write_text("theirs")
     free = checkpoint._free_name
@@ -280,11 +279,6 @@ def test_a_name_taken_in_the_meantime_is_not_replaced(tmp_path, monkeypatch, har
         return tmp_path / "f.kept-1"  # free when it was looked for
 
     monkeypatch.setattr(checkpoint, "_free_name", late)
-    if not hard_links:
-        def link(*args, **kwargs):
-            raise PermissionError(1, "no hard links")
-
-        monkeypatch.setattr(os, "link", link)
 
     assert checkpoint.set_aside(tmp_path / "f", "kept") == tmp_path / "f.kept-2"
 
@@ -302,3 +296,32 @@ def test_a_link_as_the_dataset_file_is_renamed(tmp_path):
     assert (tmp_path / "lines.jsonl.kept-1").is_symlink()
     assert not (tmp_path / "lines.jsonl").is_symlink()
     assert (tmp_path / "elsewhere").read_text() == '{"t": "mine"}\n'
+
+
+def test_the_kept_file_is_named_also_when_the_manifest_write_fails(tmp_path, caplog, monkeypatch):
+    (tmp_path / "lines.jsonl").write_text('{"t": "mine"}\n')
+
+    def full(path, text):
+        raise OSError(28, "No space left on device")
+
+    monkeypatch.setattr(manifest_module, "write_atomic", full)
+    with pytest.raises(OSError):
+        Lines().run(tmp_path)
+
+    assert "lines.jsonl.kept-1" in warnings(caplog)[0]
+    assert (tmp_path / "lines.jsonl.kept-1").read_text() == '{"t": "mine"}\n'
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_an_empty_kept_file_is_not_listed(tmp_path, refresh):
+    Lines().run(tmp_path)
+    (tmp_path / "lines.jsonl.kept-1").write_bytes(b"")  # a kill left the taken name
+    record = tmp_path / "lines_manifest.json"
+    listed = json.loads(record.read_text())
+    record.write_text(json.dumps({**listed, "kept_files": ["lines.jsonl.kept-1"]}))
+
+    (tmp_path / "lines_checkpoint.json").unlink()
+    Lines().run(tmp_path, refresh=refresh)
+
+    kept = json.loads(record.read_text()).get("kept_files", [])
+    assert "lines.jsonl.kept-1" not in kept

@@ -335,9 +335,9 @@ class Source(ABC):
             return
         data = _jsonl_path(dataset, output_dir)
         shown, kept = data.resolve(), set_aside(data, "kept").name
-        note_kept(dataset, output_dir, kept)
         LOG.warning("[%s] %s has rows that no checkpoint records, it is now %s; the "
                     "harvest starts from its first page", self.name, shown, kept)
+        note_kept(dataset, output_dir, kept)
 
     def _harvest(self, dataset: str, output_dir: Path, limit: int,
                  expected: Iterable[str] = ()) -> int:
