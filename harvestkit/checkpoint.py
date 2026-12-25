@@ -67,15 +67,24 @@ def is_damaged(path: Path) -> bool:
 
 
 def set_aside(path: Path, why: str = "damaged") -> Path:
-    """Rename *path* to a free name beside it. Nothing is removed."""
-    target = _free_name(path, why)
+    """Rename *path* to a free name beside it. No file with data is replaced,
+    also when another process takes a name at the same time."""
+    while True:
+        target = _free_name(path, why)
+        if path.is_dir():
+            break
+        try:
+            open(target, "xb").close()  # takes the name
+            break
+        except FileExistsError:
+            continue
     os.replace(path, target)
     return target
 
 
 def _free_name(path: Path, why: str) -> Path:
     number = 1
-    while (target := path.with_name(f"{path.name}.{why}-{number}")).exists():
+    while os.path.lexists(target := path.with_name(f"{path.name}.{why}-{number}")):
         number += 1
     return target
 
@@ -232,6 +241,15 @@ def tail_ids(name: str, id_field: str, size: int, output_dir: Path) -> Set[str]:
             if val is not None and val != "":
                 ids.add(str(val))
     return ids
+
+
+def has_rows(name: str, output_dir: Path) -> bool:
+    """Whether the JSONL file has a row, or a part of one."""
+    path = _jsonl_path(name, output_dir)
+    if not path.exists():
+        return False
+    with open(path, "rb") as fh:
+        return any(line.strip() for line in fh)
 
 
 def count_rows(name: str, output_dir: Path) -> int:
