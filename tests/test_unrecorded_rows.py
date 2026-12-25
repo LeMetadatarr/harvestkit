@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 
 import pytest
 
@@ -325,3 +326,34 @@ def test_an_empty_kept_file_is_not_listed(tmp_path, refresh):
 
     kept = json.loads(record.read_text()).get("kept_files", [])
     assert "lines.jsonl.kept-1" not in kept
+
+
+@pytest.mark.parametrize("tries", [1, 3])
+def test_a_refused_rename_leaves_no_empty_file(tmp_path, monkeypatch, tries):
+    (tmp_path / "f").write_text("mine")
+
+    def refuse(source, target):
+        raise PermissionError(13, "in use")
+
+    monkeypatch.setattr(os, "replace", refuse)
+    for _ in range(tries):
+        with pytest.raises(PermissionError):
+            checkpoint.set_aside(tmp_path / "f", "kept")
+
+    assert [p.name for p in tmp_path.iterdir()] == ["f"]
+    assert (tmp_path / "f").read_text() == "mine"
+
+
+def test_a_rename_that_happened_and_then_failed_keeps_the_rows(tmp_path, monkeypatch):
+    (tmp_path / "f").write_text("mine")
+    replace = os.replace
+
+    def late_error(source, target):
+        replace(source, target)
+        raise OSError(5, "I/O error")
+
+    monkeypatch.setattr(os, "replace", late_error)
+    with pytest.raises(OSError):
+        checkpoint.set_aside(tmp_path / "f", "kept")
+
+    assert (tmp_path / "f.kept-1").read_text() == "mine"

@@ -72,14 +72,19 @@ def set_aside(path: Path, why: str = "damaged") -> Path:
     while True:
         target = _free_name(path, why)
         if path.is_dir():
-            break
+            os.replace(path, target)
+            return target
         try:
             open(target, "xb").close()  # takes the name
-            break
         except FileExistsError:
             continue
-    os.replace(path, target)
-    return target
+        try:
+            os.replace(path, target)
+        except OSError:
+            if not target.lstat().st_size:  # still the file made above
+                target.unlink()
+            raise
+        return target
 
 
 def _free_name(path: Path, why: str) -> Path:
