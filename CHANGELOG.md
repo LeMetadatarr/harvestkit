@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.2a1](https://github.com/LeMetadatarr/harvestkit/tree/0.5.2a1) (2026-12-25)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.5.1a1...0.5.2a1)
+
+**Merged pull requests:**
+
+- fix: collect again when a dataset without ids has no checkpoint [\#42](https://github.com/LeMetadatarr/harvestkit/pull/42) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.5.1a1](https://github.com/LeMetadatarr/harvestkit/tree/0.5.1a1) (2026-12-24)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.5.0a1...0.5.1a1)
