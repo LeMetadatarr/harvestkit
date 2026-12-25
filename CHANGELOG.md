@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.5.3a1](https://github.com/LeMetadatarr/harvestkit/tree/0.5.3a1) (2026-12-25)
+
+[Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.5.2a1...0.5.3a1)
+
+**Merged pull requests:**
+
+- fix: leave no empty kept file when a rename is refused [\#44](https://github.com/LeMetadatarr/harvestkit/pull/44) ([openvoiceos-bot](https://github.com/openvoiceos-bot))
+
 ## [0.5.2a1](https://github.com/LeMetadatarr/harvestkit/tree/0.5.2a1) (2026-12-25)
 
 [Full Changelog](https://github.com/LeMetadatarr/harvestkit/compare/0.5.1a1...0.5.2a1)
